@@ -104,6 +104,34 @@ def test_latest_tie_projection_and_real_plan(pg_factory):
     assert t.latest(symbols='missing').one() is None
 
 
+def test_one_fetches_only_the_final_two_rows(pg_factory, monkeypatch):
+    """重复行判定只需两行，不能提前截断同一分组的历史数据或改变原查询。"""
+    table = pg_factory(pk=['symbol', 'ts'], time='ts', symbol_column='symbol',
+                       columns={'symbol': 'text', 'ts': 'integer', 'value%': 'integer'})
+    table.write([{'symbol': symbol, 'ts': ts, 'value%': ts}
+                 for symbol in 'ABC' for ts in range(4)])
+    sizes = []
+    execute = table._execute_query
+
+    def tracked(*args, **kwargs):
+        rows = execute(*args, **kwargs)
+        sizes.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(table, '_execute_query', tracked)
+    for query, count in [(table.query(), 12), (table.query(limit=5), 5),
+                         (table.latest(), 3), (table.latest(symbols=['B', 'C', 'A']), 3)]:
+        with pytest.raises(BadArgument, match='at most one row'):
+            query.one()
+        assert sizes[-1] == 2
+        assert len(query.to_list()) == count
+    assert table.query(limit=0).one() is None
+    assert table.query(columns=['value%'], order_by='ts desc', limit=1).one() == {'value%': 3}
+    assert table.latest(symbols=['A', 'A'], columns=['value%']).one() == {'value%': 3}
+    assert table.asof(symbols='A', as_of=1).one()['ts'] == 1
+    assert table.latest(symbols='missing').one() is None
+
+
 def test_explain_pruning_metrics_and_redaction(pair):
     """默认 EXPLAIN 不执行，脱敏不保留业务常量；ANALYZE 提供实际指标。"""
     pg, _ = pair

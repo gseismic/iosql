@@ -135,7 +135,11 @@ class _Query:
         return self._table._execute_query(*self._sql(), to_dict=True)
 
     def one(self):
-        rows = self.to_list()
+        # 仅在原查询完成分组、排序及用户指定的 LIMIT 后判断是否有第二行。
+        query, params = self._sql()
+        rows = self._table._execute_query(
+            f'SELECT * FROM ({query}) AS iosql_one LIMIT 2', params, to_dict=True,
+        )
         if len(rows) > 1:
             raise BadArgument('query.one() requires at most one row')
         return rows[0] if rows else None
