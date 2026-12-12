@@ -24,10 +24,13 @@ DEFAULT_LOGICAL_PART = "__all__"
 
 _PARTITION_KINDS = {"duration", "calendar", "range"}
 
-_NUMERIC_COLUMN_TYPES = {
+_FRACTIONAL_COLUMN_TYPES = {
+    "float", "float4", "float8", "real", "double", "double precision", "numeric", "decimal",
+}
+
+_NUMERIC_COLUMN_TYPES = _FRACTIONAL_COLUMN_TYPES | {
     "int", "integer", "int2", "int4", "int8", "smallint", "mediumint",
-    "bigint", "tinyint", "float", "float4", "float8",
-    "real", "double", "double precision", "numeric", "decimal",
+    "bigint", "tinyint",
 }
 
 
@@ -421,12 +424,14 @@ def _natural_day_bounds(local):
             arrow.get(resolve_imaginary(end.datetime)))
 
 
-def _epoch_bound(value, unit, *, lower):
-    """将闭区间对齐到整数时钟，使用精确的 epoch 微秒差。"""
+def _epoch_bound(value, unit, *, lower, fractional=False):
+    """用精确的 epoch 微秒差转换边界，仅整数时钟需要按方向取整。"""
     delta = value.to('UTC').datetime - datetime(1970, 1, 1, tzinfo=timezone.utc)
     microseconds = ((delta.days * 86400 + delta.seconds) * 1_000_000
                     + delta.microseconds)
     divisor = 1000 if unit == 'ms' else 1_000_000
+    if fractional:
+        return microseconds / divisor
     if lower:
         return -(-microseconds // divisor)
     return microseconds // divisor
@@ -484,6 +489,11 @@ class TimeColumn:
         if self.unit == 'date' or value is None or isinstance(value, (int, float)):
             return self.normalize_value(value)
         return _epoch_bound(arrow.get(value), self.unit, lower=lower)
+
+    def _fractional_bound(self, value):
+        if isinstance(value, (int, float)):
+            return value
+        return _epoch_bound(arrow.get(value), self.unit, lower=False, fractional=True)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

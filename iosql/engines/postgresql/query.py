@@ -196,11 +196,6 @@ class PostgreSQLQueryMixin(TimeseriesQueryMixin):
             return _TimeColumn(self, logical, physical)
         return logical
 
-    def _normalize_query_time_bound(self, time_column, value, *, lower):
-        if isinstance(time_column, _TimeColumn):
-            return time_column.normalize_bound(value, lower=lower)
-        return super()._normalize_query_time_bound(time_column, value, lower=lower)
-
     def _latest_query(self, spec, by):
         contract = self.spec()
         time = self._query_time_column(contract)

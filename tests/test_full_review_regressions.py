@@ -125,6 +125,23 @@ def test_query_and_asof_align_integer_time_bounds(backend_db, unit):
     assert table.query(start=0.5, end=0.5).one() is None
 
 
+@pytest.mark.parametrize('unit, literal', [
+    ('ms', '1970-01-01T00:00:00.000500Z'),
+    ('s', '1970-01-01T00:00:00.500000Z'),
+])
+def test_floating_clock_keeps_subunit_bounds_and_day_tail(backend_db, unit, literal):
+    db, name = backend_db
+    table = db.table(name, pk=['ts'], time={'name': 'ts', 'unit': unit},
+                     columns={'ts': 'double precision', 'sym': 'text'}, symbol_column='sym')
+    table.write([{'ts': ts, 'sym': 'A'} for ts in (-0.5, 0.0, 0.5, 1.0)])
+    expected = table.query(start=0.5, end=0.5).one()
+    assert expected == {'ts': 0.5, 'sym': 'A'}
+    assert table.query(start=literal, end=literal).one() == expected
+    assert table.asof(as_of=literal).one() == expected
+    assert table.query(date='1969-12-31').one() == {'ts': -0.5, 'sym': 'A'}
+    assert len(list(table.query(date='1970-01-01').iter_rows())) == 3
+
+
 def test_sqlite_rejects_types_after_sample_before_any_write(tmp_path):
     with Database(f'sqlite://{tmp_path / "source"}') as db:
         table = db.table('records', pk=['id'], columns={'id': 'integer', 'value': 'integer'},

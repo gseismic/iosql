@@ -16,3 +16,7 @@
 ## 测试隔离
 
 2026-12-13 05:05（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `ea01326c72c96ff1c151889b872b7932b49c387d`。修改 `tests/engines/sqlite/` 下 6 个调用清理函数的测试文件及 `tests/utils/mysqlite/test_connection_pool.py`、`tests/utils/mysqlite/test_mysqlite.py`。pytest 使用 tmp_path，直接执行脚本时使用独立临时目录，去掉固定路径删除。两个进程从同一个临时工作目录并行运行，各 58 通过、11 个旧分区格式测试按原标记跳过。工作目录哨兵与原 database 的 6 份文件哈希均不变，相关文件 Ruff 通过。
+
+## 浮点时间窗口
+
+2026-12-13 05:05（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `3a9a52d56dd35f661b41e7743d283353f6720d1e`。`iosql/spec.py`、`iosql/core/query/timeseries.py`、`iosql/engines/postgresql/query.py` 区分浮点与整数时间。前者按精确微秒差换算边界，业务日上界使用次日开区间。`tests/test_full_review_regressions.py` 增加秒、毫秒的三后端等值窗口、asof、流式读取与跨 epoch 自然日用例。时序及 PostgreSQL 日历专项 98 通过，Ruff 通过。

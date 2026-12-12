@@ -5,6 +5,7 @@ import warnings
 from .where import Where
 from .case import CaseExpression
 from ...exception import BadArgument, MissingTimeColumn
+from ...spec import _FRACTIONAL_COLUMN_TYPES
 
 
 class TimeseriesQueryMixin:
@@ -63,8 +64,12 @@ class TimeseriesQueryMixin:
                     'value': symbols,
                 })
 
-        if query_spec.date is not None:
+        if any(value is not None for value in (query_spec.date, query_spec.start, query_spec.end)):
             time_column = self._query_time_column(table_spec)
+            declaration = str(table_spec.columns.get(time_column.name)).lower().split('(', 1)[0].strip()
+            fractional = time_column.unit != 'date' and declaration in _FRACTIONAL_COLUMN_TYPES
+
+        if query_spec.date is not None:
             start, end = time_column.normalize_date_range(query_spec.date)
             if time_column.unit == 'date':
                 generated.append({
@@ -73,9 +78,11 @@ class TimeseriesQueryMixin:
                     'value': start,
                 })
             else:
+                # 浮点时钟在自然日最后一个单位内仍可存储小数，右界取次日零点。
                 generated.extend([
                     {'field': time_column.name, 'op': '>=', 'value': start},
-                    {'field': time_column.name, 'op': '<=', 'value': end},
+                    {'field': time_column.name, 'op': '<' if fractional else '<=',
+                     'value': end + 1 if fractional else end},
                 ])
 
         if query_spec.session is not None:
@@ -97,26 +104,16 @@ class TimeseriesQueryMixin:
                     'value': sessions,
                 })
 
-        if query_spec.start is not None or query_spec.end is not None:
-            time_column = self._query_time_column(table_spec)
-            if query_spec.start is not None:
+        for op, value in (('>=', query_spec.start), ('<=', query_spec.end)):
+            if value is not None:
                 generated.append({
                     'field': time_column.name,
-                    'op': '>=',
-                    'value': self._normalize_query_time_bound(time_column, query_spec.start, lower=True),
-                })
-            if query_spec.end is not None:
-                generated.append({
-                    'field': time_column.name,
-                    'op': '<=',
-                    'value': self._normalize_query_time_bound(time_column, query_spec.end, lower=False),
+                    'op': op,
+                    'value': (time_column._fractional_bound(value) if fractional
+                              else time_column.normalize_bound(value, lower=op == '>=')),
                 })
 
         return self._combine_query_where(query_spec.where, generated)
-
-    def _normalize_query_time_bound(self, time_column, value, *, lower):
-        """默认沿用逻辑时钟；物理存储精度不同的后端可分别对齐上下界。"""
-        return time_column.normalize_bound(value, lower=lower)
 
     def _query_time_column(self, table_spec):
         if not table_spec or not table_spec.time:
