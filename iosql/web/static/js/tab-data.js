@@ -1057,7 +1057,7 @@
       }
       IU.DetailPanel.open(c, v, {
         note: note,
-        actions: [{
+        actions: v && typeof v === 'object' && typeof v.base64 === 'string' ? [] : [{
           label: '以此值过滤',
           onClick: function () { IU.DetailPanel.close(); filterByValue(c, v); }
         }]

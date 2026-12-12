@@ -76,7 +76,7 @@ class Case(object):
 
     def _parse_value(self, value):
         o_value = None
-        if isinstance(value, (int, float, bool, str, tuple, list)):
+        if isinstance(value, (int, float, bool, str, bytes, tuple, list)):
             o_value = self._parse_nondict_value(value)
         elif isinstance(value, dict):
             if 'value' not in value:
@@ -84,6 +84,8 @@ class Case(object):
                     f"Case value dict 需要 `value` 键，得到 {value}"
                 )
             __value = value['value']
+            if value.get('type') == 'const':
+                return {'value': __value, 'type': 'const'}
             if 'type' not in value:
                 o_value = self._parse_nondict_value(__value)
             else:
@@ -95,10 +97,10 @@ class Case(object):
         return o_value
 
     def _parse_nondict_value(self, value):
-        if isinstance(value, (int, float, bool, tuple, list)):
+        if isinstance(value, (int, float, bool, bytes, tuple, list)):
             o_value = {'value': value, 'type': 'const'}
         elif isinstance(value, str):
-            o = re.match(r'\[\[(.*?)\]\]', value)
+            o = re.fullmatch(r'\[\[(.*?)\]\]', value)
             if o:
                 o_value = {
                     'value': o.group(1).strip(),
@@ -124,9 +126,9 @@ class Case(object):
                     '示例: {"field": "symbol", "op": "in", "value": ["AAPL", "MSFT"]}'
                 )
         else:
-            if not isinstance(value, (int, float, str)):
+            if not isinstance(value, (int, float, str, bytes)):
                 raise BadArgument(
-                    f'op `{op}` 的值必须是 int/float/str，'
+                    f'op `{op}` 的值必须是 int/float/str/bytes，'
                     f'得到 {type(value).__name__}: {value}'
                 )
 

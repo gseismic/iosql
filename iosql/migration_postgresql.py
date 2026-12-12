@@ -7,13 +7,13 @@ import math
 import shutil
 import uuid
 from contextlib import closing
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import psycopg2
 from psycopg2 import sql
 
-from .coordination_postgresql import task_lock
-from .exception import BadArgument, MigrationLockTimeout, MigrationRecoveryRequired
+from .coordination_postgresql import database_identity, task_lock
+from .exception import BadArgument, MigrationLockTimeout, MigrationRecoveryRequired, UnsafeOperation
 from .migration import _verify, validate_contract
 from .spec import TableContract
 
@@ -50,14 +50,18 @@ def _lock(connection, schema, names):
 
 
 class SourceSnapshot:
-    def __init__(self, uri, plans, timeout):
+    def __init__(self, uri, plans, timeout, control_connection=None):
         self.uri, self.plans, self.timeout = uri, plans, timeout
+        self.control_connection = control_connection
         self.connection = None
 
     def __enter__(self):
         try:
             self.connection = _connect(self.uri, self.timeout)
             self.schema = _configure(self.connection, self.timeout)
+            if (self.control_connection is not None
+                    and database_identity(self.connection) != database_identity(self.control_connection)):
+                raise UnsafeOperation('PostgreSQL 源快照连接与协调锁连接指向不同数据库')
             _lock(self.connection, self.schema, [plan.name for plan in self.plans])
             return self
         except BaseException:
@@ -81,7 +85,9 @@ class SourceSnapshot:
                     break
                 if names is None:
                     names = [item[0] for item in cursor.description]
-                yield [dict(zip(names, row)) for row in rows]
+                # psycopg2 以 memoryview 返回 BYTEA，目录后端接收 bytes。
+                yield [dict(zip(names, (bytes(value) if isinstance(value, memoryview) else value
+                                        for value in row))) for row in rows]
 
     def __exit__(self, *args):
         if self.connection is not None:
@@ -111,8 +117,10 @@ def _stage_uri(uri, schema):
     options = ' '.join(value for key, value in params if key == 'options')
     params = [(key, value) for key, value in params if key != 'options']
     params.append(('options', (options + ' -csearch_path=' + schema).strip()))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(params, quote_via=quote), parts.fragment))
+    query = urlencode(params, quote_via=quote)
+    # 空 authority 的 service 或 Unix socket URI 也必须保留 libpq 的 ://。
+    fragment = '#' + parts.fragment if parts.fragment else ''
+    return f'{parts.scheme}://{parts.netloc}{parts.path}?{query}{fragment}'
 
 
 class PostgreSQLPublisher:
@@ -135,9 +143,11 @@ class PostgreSQLPublisher:
 
     def preflight(self, plans, verify):
         self.plans = plans
-        self.coordinator.ensure_control()
         self.connection = _connect(self.uri, self.timeout)
         self.schema = _configure(self.connection, self.timeout)
+        if database_identity(self.connection) != database_identity(self.coordinator.connection):
+            raise UnsafeOperation('PostgreSQL 目标写入连接与协调锁连接指向不同数据库')
+        self.coordinator.ensure_control()
         existing = []
         for plan in plans:
             table = _adapter(self.uri, self.connection, self.schema, plan.target_name, plan.target_spec)

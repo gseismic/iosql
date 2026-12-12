@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import csv
 import errno
@@ -18,10 +19,12 @@ import io
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
 import webbrowser
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NoReturn, Optional
@@ -31,10 +34,9 @@ import typer
 
 from iosql import Database, PartitionSpec, format_partition_spec
 from iosql._migration_progress import observe as _observe_migration
-from iosql.coordination import exclusive_resources, lease, physical_path, resource, timeout_value
+from iosql.coordination import exclusive_resources, lease, operation, resource, timeout_value
 from iosql.migration import backup_snapshot, publish_snapshot
 from iosql.exception import DatabaseBusy, IosqlError, MigrationLockTimeout, PartitionSpecError
-from iosql.utils.mysqlite import Database as MyDatabase
 from iosql.utils.storage_identity import is_iosql_database
 
 
@@ -45,6 +47,8 @@ app.add_typer(index_app, name="index")
 _PART_DATA_TABLE_NAME = "data"
 _ROW_FORMATS = {"json", "jsonl", "csv"}
 _WRITE_MODES = {"append", "ignore", "upsert", "replace"}
+_CSV_NULL = r"\N"
+_CSV_BLOB_PREFIX = "base64:"
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -478,8 +482,7 @@ def _read_rows(path: Path, format_: str) -> List[Dict[str, Any]]:
     return list(_iter_read_rows(path, format_))
 
 
-def _iter_read_rows(path: Path, format_: str) -> Iterable[Dict[str, Any]]:
-    fmt = _normalize_row_format(format_, path)
+def _iter_read_rows(path: Path, fmt: str) -> Iterable[tuple[int, Dict[str, Any]]]:
     if not path.exists():
         _fail(f"输入文件不存在: {path}")
 
@@ -491,11 +494,10 @@ def _iter_read_rows(path: Path, format_: str) -> Iterable[Dict[str, Any]]:
         except json.JSONDecodeError as exc:
             _fail(f"JSON 解析失败: {exc}")
         if isinstance(data, dict):
-            yield data
+            yield 1, data
             return
         if isinstance(data, list) and all(isinstance(item, dict) for item in data):
-            for item in data:
-                yield dict(item)
+            yield from enumerate(data, 1)
             return
         _fail("JSON 输入必须是对象或对象数组")
 
@@ -510,7 +512,7 @@ def _iter_read_rows(path: Path, format_: str) -> Iterable[Dict[str, Any]]:
                     _fail(f"JSONL 第 {line_no} 行解析失败: {exc.msg}")
                 if not isinstance(item, dict):
                     _fail(f"JSONL 第 {line_no} 行不是对象")
-                yield item
+                yield line_no, item
         return
 
     with path.open("r", encoding="utf-8-sig", newline="") as file:
@@ -519,15 +521,15 @@ def _iter_read_rows(path: Path, format_: str) -> Iterable[Dict[str, Any]]:
             # restkey=None 表示该行字段数多于表头；字段值 None 表示少于表头
             if None in row or any(value is None for value in row.values()):
                 _fail(f"行字段与表头不匹配（第 {reader.line_num} 行）")
-            yield dict(row)
+            yield reader.line_num, dict(row)
 
 
 def _iter_row_batches(
     path: Path,
     format_: str,
     batch_size: int,
-) -> Iterable[List[Dict[str, Any]]]:
-    batch: List[Dict[str, Any]] = []
+) -> Iterable[List[tuple[int, Dict[str, Any]]]]:
+    batch = []
     for row in _iter_read_rows(path, format_):
         batch.append(row)
         if len(batch) >= batch_size:
@@ -538,38 +540,68 @@ def _iter_row_batches(
 
 
 def _coerce_import_batch(
-    batch: List[Dict[str, Any]],
+    batch: List[tuple[int, Dict[str, Any]]],
     table_spec,
+    fmt: str,
 ) -> List[Dict[str, Any]]:
     column_types = dict(getattr(table_spec, "columns", None) or {})
-    if not column_types:
-        return batch
     return [
         {
-            key: _coerce_import_value(value, column_types.get(key), key)
+            key: _coerce_import_value(value, column_types.get(key), key, fmt, position)
             for key, value in row.items()
         }
-        for row in batch
+        for position, row in batch
     ]
 
 
-def _coerce_import_value(value: Any, type_: Any, column: str) -> Any:
-    if type_ is None or not isinstance(value, str):
-        return value
-    if value == "":
-        return None
+def _is_csv_null_escape(value):
+    return isinstance(value, str) and value.startswith("\\") and value.lstrip("\\") == "N"
 
+
+def _coerce_import_value(value, type_, column, fmt, position):
+    if fmt == "csv" and _is_csv_null_escape(value):
+        if value == _CSV_NULL:
+            return None
+        value = value[1:]
     normalized = str(type_).strip().lower()
     try:
-        if normalized in {"integer", "int", "bigint", "smallint"}:
-            return int(value)
-        if normalized in {"float", "real", "double", "numeric", "decimal"}:
-            return float(value)
+        if value is None:
+            return None
+        if normalized in {"blob", "bytea"}:
+            if fmt != "csv" and isinstance(value, dict) and set(value) == {"base64"}:
+                value = value["base64"]
+            if not isinstance(value, str):
+                raise ValueError("应为 base64 文本")
+            if fmt == "csv":
+                if value == "":
+                    return None
+                if value.startswith(_CSV_BLOB_PREFIX):
+                    value = value[len(_CSV_BLOB_PREFIX):]
+                elif value.startswith(("b'", 'b"')):
+                    # 历史 CSV 使用 str(bytes)，只接受解析结果为 bytes 的字面量。
+                    legacy = ast.literal_eval(value)
+                    if isinstance(legacy, bytes):
+                        return legacy
+                    raise ValueError("应为二进制字面量")
+            return base64.b64decode(value, validate=True)
+        if normalized in {"integer", "int", "bigint", "smallint"} and isinstance(value, str):
+            return None if fmt == "csv" and value == "" else int(value)
+        if normalized in {"float", "real", "double", "double precision", "numeric", "decimal"} and isinstance(value, str):
+            return None if fmt == "csv" and value == "" else float(value)
         if normalized in {"boolean", "bool"}:
-            return value.strip().lower() in {"1", "true", "t", "yes", "y"}
-    except ValueError as exc:
-        _fail(f"字段 {column} 无法转换为 {type_}: {value}")
-        raise AssertionError("unreachable") from exc
+            if type(value) in (bool, int) and value in (0, 1):
+                return bool(value)
+            if isinstance(value, str):
+                token = value.strip().lower()
+                if fmt == "csv" and value == "":
+                    return None
+                if token in {"1", "true", "t", "yes", "y"}:
+                    return True
+                if token in {"0", "false", "f", "no", "n"}:
+                    return False
+            raise ValueError("未知布尔值")
+    except (ValueError, SyntaxError):
+        _fail(f"第 {position} 行字段 {column} 无法转换为 {type_}: {value!r}")
     return value
 
 
@@ -591,8 +623,21 @@ def _rows_to_csv(rows: List[Dict[str, Any]]) -> str:
         return ""
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(_csv_row(row) for row in rows)
     return output.getvalue()
+
+
+def _csv_row(row):
+    encoded = {}
+    for column, value in row.items():
+        if value is None:
+            value = _CSV_NULL
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            value = _CSV_BLOB_PREFIX + _json_default(value)
+        elif _is_csv_null_escape(value):
+            value = "\\" + value
+        encoded[column] = value
+    return encoded
 
 
 def _emit_rows(rows: List[Dict[str, Any]], format_: str) -> None:
@@ -651,40 +696,29 @@ def _write_row_batches_to_stream(
                 extrasaction="ignore",
             )
             writer.writeheader()
-        writer.writerows(batch)
+        writer.writerows(_csv_row(row) for row in batch)
         rows_written += len(batch)
     return rows_written
 
 
-def _part_db_paths(source_path: Path, table_name: str) -> List[Path]:
-    data_dir = physical_path(source_path) / table_name / "data"
-    if not data_dir.exists():
-        return []
-    return sorted(data_dir.glob("*.sqlite3"))
-
-
-def _indexes_for_part(path: Path) -> List[str]:
-    db = MyDatabase(str(path), verbose=0)
-    try:
-        return db.get_table_indices(_PART_DATA_TABLE_NAME, exclude_autoindex=True)
-    finally:
-        db.close()
-
-
-def _index_report(source_path: Path, table_name: str) -> List[Dict[str, Any]]:
+def _index_report(table) -> List[Dict[str, Any]]:
     report = []
-    for path in _part_db_paths(source_path, table_name):
-        report.append({
-            "path": str(path),
-            "indexes": _indexes_for_part(path),
-        })
+    with operation(table), table._mutation_lock():
+        refs = table._physical_part_refs(lightweight=True)
+        for ref in sorted(refs, key=lambda item: item.path):
+            table._ensure_ref_file_present(ref)
+            with table._part_db(ref.path, auto_commit=False) as db:
+                report.append({
+                    "path": str(ref.path),
+                    "indexes": db.get_table_indices(_PART_DATA_TABLE_NAME),
+                })
     return report
 
 
-def _missing_indexes(source_path: Path, table_name: str, pk_columns: List[str]) -> List[Dict[str, Any]]:
+def _missing_indexes(table, pk_columns: List[str]) -> List[Dict[str, Any]]:
     missing = []
     expected = {column: f"{_PART_DATA_TABLE_NAME}_{column}_index" for column in pk_columns}
-    for item in _index_report(source_path, table_name):
+    for item in _index_report(table):
         indexes = set(item["indexes"])
         missing_columns = [
             column for column, index_name in expected.items()
@@ -703,6 +737,16 @@ def _missing_index_columns(missing: List[Dict[str, Any]]) -> List[str]:
     for item in missing:
         columns.update(item["missing"])
     return sorted(columns)
+
+
+def _export_output_mode(output):
+    try:
+        mode = output.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        _fail(f"导出目标必须是普通文件: {output}")
+    return stat.S_IMODE(mode)
 
 
 def _partition_desc(partition) -> str:
@@ -1634,8 +1678,8 @@ def export_data(
 
     fmt = _normalize_row_format(format_, output)
     source_uri, _ = _require_source(source)
-    output_parent = output.parent if str(output.parent) else Path(".")
-    missing_dirs = _missing_parent_dirs(output_parent)
+    _export_output_mode(output)
+    missing_dirs = _missing_parent_dirs(output.parent)
     tmp_path: Optional[Path] = None
     rows = 0
     db = Database(source_uri)
@@ -1649,21 +1693,23 @@ def export_data(
             batch_size=batch_size,
             to_dict=True,
         )
-        tmp_dir = None if missing_dirs else str(output_parent)
+        # 最近的已有父目录和待建立的输出目录在同一文件系统。
+        tmp_dir = missing_dirs[-1].parent if missing_dirs else output.parent
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{output.name}.",
             suffix=".tmp",
             dir=tmp_dir,
         )
         tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+        with closing(batches), os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
             rows = _write_row_batches_to_stream(stream, batches, fmt)
-        if output.exists():
+        mode = _export_output_mode(output)
+        if mode is not None:
             # 保留既有文件权限，避免 mkstemp 的 0600 泄漏到导出结果
-            os.chmod(tmp_path, output.stat().st_mode & 0o7777)
+            os.chmod(tmp_path, mode)
         try:
             _create_dirs(missing_dirs)
-            shutil.move(str(tmp_path), str(output))
+            os.replace(tmp_path, output)
         except BaseException:
             _remove_empty_dirs(missing_dirs)
             raise
@@ -1706,10 +1752,9 @@ def import_data(
         table_spec = t.spec()
         if not table_spec:
             _fail(f"表无契约，无法使用 table.write(): {table}")
-        for batch in _iter_row_batches(file, format_, batch_size):
-            if not batch:
-                continue
-            batch = _coerce_import_batch(batch, table_spec)
+        fmt = _normalize_row_format(format_, file)
+        for batch in _iter_row_batches(file, fmt, batch_size):
+            batch = _coerce_import_batch(batch, table_spec, fmt)
             rows_seen += len(batch)
             result = t.write(batch, mode=write_mode)
             batches_committed += 1
@@ -1754,7 +1799,7 @@ def doctor(
     fix: bool = typer.Option(False, "--fix", help="自动修复缺失主键索引"),
 ):
     """诊断数据库健康状态。"""
-    source_uri, source_path = _require_source(source)
+    source_uri, _ = _require_source(source)
     db = Database(source_uri)
     issues = 0
     unresolved = 0
@@ -1784,7 +1829,7 @@ def doctor(
                 typer.echo("  partition: none")
 
             pk = table_spec.primary_key
-            missing_cols = _missing_index_columns(_missing_indexes(source_path, tname, pk))
+            missing_cols = _missing_index_columns(_missing_indexes(t, pk))
             existing_cols = [c for c in pk if c not in missing_cols]
             if existing_cols:
                 parts = [f"{c} ✓" for c in existing_cols]
@@ -1837,7 +1882,7 @@ def doctor(
                     for column in missing_cols:
                         t.create_index(column)
                         fixed += 1
-                    remaining = _missing_indexes(source_path, tname, pk)
+                    remaining = _missing_indexes(t, pk)
                     if remaining:
                         unresolved += 1
                         typer.echo(f"    fix incomplete: {_missing_index_columns(remaining)}")
@@ -2187,14 +2232,11 @@ def index_list(
     source: str = typer.Option(..., "--source", "-s", help="数据库 URI 或本地路径"),
     table: str = typer.Option(..., "--table", "-t", help="表名"),
 ):
-    """列出所有物理分区文件上的索引。"""
-    source_uri, source_path = _require_source(source)
-    db = Database(source_uri)
-    try:
-        _require_table(db, table)
-    finally:
-        db.close()
-    _echo_json({"table": table, "parts": _index_report(source_path, table)})
+    """列出当前生效的物理分区文件上的索引。"""
+    source_uri, _ = _require_source(source)
+    with Database(source_uri) as db:
+        parts = _index_report(_require_table(db, table))
+    _echo_json({"table": table, "parts": parts})
 
 
 @index_app.command("check")
@@ -2203,14 +2245,14 @@ def index_check(
     table: str = typer.Option(..., "--table", "-t", help="表名"),
 ):
     """检查主键索引是否完整。"""
-    source_uri, source_path = _require_source(source)
+    source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
         table_obj = _require_table(db, table)
         table_spec = table_obj.spec()
         if not table_spec or not table_spec.primary_key:
             _fail(f"表无契约或无主键: {table}")
-        missing = _missing_indexes(source_path, table, table_spec.primary_key)
+        missing = _missing_indexes(table_obj, table_spec.primary_key)
     finally:
         db.close()
 

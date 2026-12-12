@@ -15,7 +15,6 @@ import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .exception import (
     BadArgument, DatabaseBusy, MigrationLockTimeout,
@@ -58,6 +57,7 @@ class Resource:
     uri: str
     backend: str
     path: Path | None = None
+    identity_known: bool = True
 
     @property
     def control_dir(self):
@@ -84,13 +84,25 @@ def resource(uri):
         key = 'local:' + os.path.normcase(str(path))
         return Resource(key, uri, schema, path)
     if schema == 'postgresql':
-        parsed = urlsplit(uri)
-        # 密码、用户名与 search_path 不改变同一数据库的协调锁。
-        key = 'postgresql:{}:{}/{}'.format(
-            (parsed.hostname or '').lower(), parsed.port or 5432,
-            parsed.path.strip('/'),
+        service = options.get('service') or os.environ.get('PGSERVICE')
+        host = options.get('host') or (None if service else os.environ.get('PGHOST'))
+        hostaddr = options.get('hostaddr') or (None if service else os.environ.get('PGHOSTADDR'))
+        port = options.get('port') or (None if service else os.environ.get('PGPORT')) or '5432'
+        database = options.get('db') or (None if service else os.environ.get('PGDATABASE'))
+        if database is None:
+            database = options.get('user') or os.environ.get('PGUSER')
+        endpoint = hostaddr or host or ''
+        if not endpoint.startswith('/'):
+            endpoint = endpoint.lower()
+        identity_known = not service and ',' not in endpoint and bool(endpoint and database)
+        # 密码、用户（数据库名省略的情况除外）与 search_path 不改变数据库身份。
+        key = 'postgresql:' + json.dumps(
+            [endpoint, str(port), database, service,
+             options.get('target_session_attrs') if ',' in endpoint else None,
+             options.get('load_balance_hosts') if ',' in endpoint else None],
+            ensure_ascii=False,
         )
-        return Resource(key, uri, schema)
+        return Resource(key, uri, schema, identity_known=identity_known)
     raise BadArgument('该后端没有库级协调协议')
 
 
@@ -452,6 +464,7 @@ def invalidate_namespace(uri):
     state.update(format=_FORMAT, identity=item.key, namespace_revision=revision)
     atomic_json(item.state_path, state)
     entry.namespace_revision = revision
+    return revision
 
 
 @contextmanager

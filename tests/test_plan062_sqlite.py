@@ -28,6 +28,7 @@ from iosql.exception import BadArgument, TableSpecConflict, UnsafeOperation
 from iosql.spec import TableContract
 import iosql.engines.sqlite.table as table_module
 from iosql.engines.sqlite.query_util import build_or_cases_subquery
+from iosql.utils.mysqlite.table import Table as PhysicalTable
 
 
 DAY = 86_400_000
@@ -56,15 +57,17 @@ def test_concurrent_read_does_not_rollback_delete(tmp_path, monkeypatch):
     about_to_delete = threading.Event()
     reader_done = threading.Event()
     errors = []
-    original_build = table_module.build_delete_query
+    original_execute = PhysicalTable.execute_params
 
-    def hooked_build_delete_query(*args, **kwargs):
+    def before_delete(self, sql, params=None, commit=None):
         # 在执行 DELETE 之前，让读线程把共享 auto_commit 翻回 False
-        about_to_delete.set()
-        _wait(reader_done)
-        return original_build(*args, **kwargs)
+        if str(self.database.db_file) == part_file and sql.startswith("DELETE FROM data "):
+            about_to_delete.set()
+            _wait(reader_done)
+            assert self.auto_commit is False
+        return original_execute(self, sql, params, commit)
 
-    monkeypatch.setattr(table_module, "build_delete_query", hooked_build_delete_query)
+    monkeypatch.setattr(PhysicalTable, "execute_params", before_delete)
 
     def reader():
         try:

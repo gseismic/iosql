@@ -595,7 +595,15 @@ class Table(DirectoryTable):
                         conn.execute('INSERT INTO rows SELECT * FROM data')
                 sql = 'SELECT * FROM rows'
                 if order:
-                    sql += ' ORDER BY ' + self._order_by_sql(order, '*', spec.columns)
+                    keys = []
+                    for column in order:
+                        field = self._quote_identifier(column)
+                        if _sql_type(spec.columns[column]) == 'DOUBLE':
+                            # DuckDB 1.x 可能用排序键替换同列投影，并已将 -0 归为 +0。
+                            # 用等价的表达式排序，单独从原列读取浮点载荷。
+                            field = f'CASE WHEN {field} = 0 THEN 0::DOUBLE ELSE {field} END'
+                        keys.append(f'{field} ASC NULLS FIRST')
+                    sql += ' ORDER BY ' + ', '.join(keys)
                 cursor = conn.execute(sql)
                 names = [description[0] for description in cursor.description]
                 while True:
@@ -764,33 +772,36 @@ class Table(DirectoryTable):
         except (UnsafeOperation, _duckdb().Error, OSError) as exc:
             self._add_segment_issue(result, ref, 'parquet_integrity_failed', str(exc))
 
-    def _delete_and_cases(self, cases, column_types):
-        total = 0
-        with self._mutation_lock():
-            refs = self._get_select_part_refs(cases)
-            spec = self.spec()
-            layout = spec.physical_layout if spec else PhysicalLayout()
-            for ref in refs:
-                self._ensure_ref_file_present(ref)
-                path = self._get_part_dbfile(ref.part_key)
-                count_query = build_select_count_query('data', cases, column_types)
-                delete_query = build_delete_query('data', cases, column_types)
-                try:
-                    with self._connection() as conn:
-                        self._create_view(conn, path, {column: {'type': type_} for column, type_ in column_types.items()})
-                        count = conn.execute(count_query.sql, count_query.params).fetchone()[0]
-                        if not count:
-                            continue
-                        conn.execute('DROP VIEW data')
-                        self._mutable_table(conn, path, column_types, spec.primary_key if spec else [])
-                        conn.execute(delete_query.sql, delete_query.params)
-                        self._publish(conn, path)
-                except _duckdb().Error as exc:
-                    raise UnsafeOperation(f'Parquet 删除失败 {path}: {exc}') from exc
-                total += count
-                if ref.segment_id >= 0:
-                    self._refresh_segment_info(ref.logical_part, ref.segment_id, ref.part_key, layout)
-        return total
+    def _delete_refs(self, refs, predicate, column_types):
+        spec = self.spec()
+        layout = spec.physical_layout if spec else PhysicalLayout()
+        column_info = {column: {'type': type_} for column, type_ in column_types.items()}
+        count_query = build_select_count_query('data', predicate)
+        delete_query = build_delete_query('data', predicate)
+        matches = []
+        # DuckDB 的比较可能按物理数据转换字面量。确认每个候选文件都能求值后再发布。
+        for ref in refs:
+            self._ensure_ref_file_present(ref)
+            try:
+                with self._connection() as conn:
+                    self._create_view(conn, ref.path, column_info)
+                    count = conn.execute(count_query.sql, count_query.params).fetchone()[0]
+            except _duckdb().Error as exc:
+                raise UnsafeOperation(f'Parquet 删除失败 {ref.path}: {exc}') from exc
+            if count:
+                matches.append((ref, count))
+
+        for ref, _ in matches:
+            try:
+                with self._connection() as conn:
+                    self._mutable_table(conn, ref.path, column_types, spec.primary_key if spec else [])
+                    conn.execute(delete_query.sql, delete_query.params)
+                    self._publish(conn, ref.path)
+            except _duckdb().Error as exc:
+                raise UnsafeOperation(f'Parquet 删除失败 {ref.path}: {exc}') from exc
+            if ref.segment_id >= 0:
+                self._refresh_segment_info(ref.logical_part, ref.segment_id, ref.part_key, layout)
+        return sum(count for _, count in matches)
 
     def pragma(self, key, value=None):
         raise BadArgument('Parquet 不支持 SQLite PRAGMA')

@@ -1,4 +1,7 @@
 import os
+import uuid
+from contextlib import closing
+
 import pytest
 import psycopg2
 from psycopg2 import sql
@@ -7,33 +10,16 @@ from iosql import Database, Partition, Segment
 from iosql.partition import DurationPartition
 from iosql.engines.postgresql import Table
 
-POSTGRES_URI = os.environ.get('POSTGRES_DSN') or 'postgresql://postgres:@localhost:5432/test_db'
-_POSTGRES_ERROR = None
-
-
-def _postgres_available():
-    global _POSTGRES_ERROR
-    if not POSTGRES_URI:
-        _POSTGRES_ERROR = 'POSTGRES_DSN not configured'
-        return False
-    try:
-        with psycopg2.connect(POSTGRES_URI) as conn:
-            conn.autocommit = True
-        return True
-    except psycopg2.Error as err:
-        _POSTGRES_ERROR = str(err)
-        return False
-
-
-_POSTGRES_AVAILABLE = _postgres_available()
-pytestmark = pytest.mark.skipif(
-    not _POSTGRES_AVAILABLE,
-    reason=(f'PostgreSQL instance not available: {_POSTGRES_ERROR}' if _POSTGRES_ERROR else 'PostgreSQL instance not available'),
-)
+@pytest.fixture
+def pg_uri():
+    uri = os.environ.get('POSTGRES_DSN')
+    if not uri:
+        pytest.skip('POSTGRES_DSN 未配置')
+    return uri
 
 
 def _drop_table(uri, table_name):
-    with psycopg2.connect(uri) as conn:
+    with closing(psycopg2.connect(uri)) as conn:
         conn.autocommit = True
         with conn.cursor() as cursor:
             cursor.execute(
@@ -41,14 +27,12 @@ def _drop_table(uri, table_name):
             )
 
 
-@pytest.fixture(scope='module')
-def pg_table():
-    table_name = 'iosql_test_postgresql'
-    _drop_table(POSTGRES_URI, table_name)
-
+@pytest.fixture
+def pg_table(pg_uri):
+    table_name = f'iosql_test_{uuid.uuid4().hex}'
     partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
     table = Table(
-        POSTGRES_URI,
+        pg_uri,
         table_name,
         partition_mode=Table.PARTITION_MODE_NATIVE,
         partition=partition,
@@ -61,12 +45,12 @@ def pg_table():
         'value': 'DOUBLE PRECISION',
     }
 
-    table.create_table(column_types, pk=['timestamp', 'symbol'], partition=partition)
-
-    yield table
-
-    table.close()
-    _drop_table(POSTGRES_URI, table_name)
+    try:
+        table.create_table(column_types, pk=['timestamp', 'symbol'], partition=partition)
+        yield table
+    finally:
+        table.close()
+        _drop_table(pg_uri, table_name)
 
 
 def test_postgresql_partition_insert_and_query(pg_table):
@@ -95,9 +79,8 @@ def test_postgresql_partition_insert_and_query(pg_table):
     assert filtered[0]['value'] == pytest.approx(1.0)
 
 
-def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path):
-    table_name = 'iosql_test_migration_ticks'
-    _drop_table(POSTGRES_URI, table_name)
+def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path, pg_uri):
+    table_name = f'iosql_migrate_{uuid.uuid4().hex}'
     source_uri = f"sqlite://{tmp_path}/source.iosql"
 
     try:
@@ -119,7 +102,7 @@ def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path):
             source_spec = ticks.spec()
 
             plan = source.to_postgresql(
-                POSTGRES_URI,
+                pg_uri,
                 tables={table_name: table_name},
                 dry_run=True,
                 batch_size=2,
@@ -129,7 +112,7 @@ def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path):
             assert plan.batches == 2
 
             result = source.to_postgresql(
-                POSTGRES_URI,
+                pg_uri,
                 tables={table_name: table_name},
                 verify='row-count',
                 batch_size=2,
@@ -138,7 +121,7 @@ def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path):
             assert result.source_rows == 4
             assert result.target_rows == 4
 
-        with Database(POSTGRES_URI) as target:
+        with Database(pg_uri) as target:
             names = target.table_names()
             assert table_name in names
             assert not any(
@@ -174,12 +157,11 @@ def test_sqlite_to_postgresql_migration_verify_and_query(tmp_path):
             copied = roundtrip.table('ticks_from_postgresql')
             assert copied.count_rows() == 4
     finally:
-        _drop_table(POSTGRES_URI, table_name)
+        _drop_table(pg_uri, table_name)
 
 
-def test_sqlite_calendar_text_migration_verify_and_query(tmp_path):
-    table_name = 'iosql_test_migration_events'
-    _drop_table(POSTGRES_URI, table_name)
+def test_sqlite_calendar_text_migration_verify_and_query(tmp_path, pg_uri):
+    table_name = f'iosql_migrate_{uuid.uuid4().hex}'
     source_uri = f"sqlite://{tmp_path}/calendar_source.iosql"
 
     try:
@@ -202,7 +184,7 @@ def test_sqlite_calendar_text_migration_verify_and_query(tmp_path):
             ])
 
             result = source.to_postgresql(
-                POSTGRES_URI,
+                pg_uri,
                 tables={table_name: table_name},
                 verify='row-count',
                 batch_size=2,
@@ -211,7 +193,7 @@ def test_sqlite_calendar_text_migration_verify_and_query(tmp_path):
             assert result.source_rows == 3
             assert result.target_rows == 3
 
-        with Database(POSTGRES_URI) as target:
+        with Database(pg_uri) as target:
             table = target.table(table_name)
             rows = table.select(
                 ['event_date', 'name'],
@@ -220,4 +202,4 @@ def test_sqlite_calendar_text_migration_verify_and_query(tmp_path):
             )
             assert [row['name'] for row in rows] == ['close', 'review']
     finally:
-        _drop_table(POSTGRES_URI, table_name)
+        _drop_table(pg_uri, table_name)

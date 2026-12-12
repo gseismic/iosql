@@ -22,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import psycopg2  # noqa: E402
 from psycopg2 import sql  # noqa: E402
+from benchmarks.benchmark_write import _command_output  # noqa: E402
 from iosql import Database, Partition  # noqa: E402
 
 
@@ -38,9 +39,19 @@ def contract(partitioned):
 
 
 def rss_mb():
-    # Linux 实时 RSS；独立工作进程避免前序 to_list 的高水位污染。
-    pages = int(Path('/proc/self/statm').read_text().split()[1])
-    return pages * os.sysconf('SC_PAGE_SIZE') / 1024**2
+    if sys.platform.startswith('linux'):
+        try:
+            pages = int(Path('/proc/self/statm').read_text().split()[1])
+            return pages * os.sysconf('SC_PAGE_SIZE') / 1024**2
+        except (OSError, ValueError, IndexError):
+            pass
+    return peak_rss_mb()
+
+
+def peak_rss_mb():
+    # macOS 的 ru_maxrss 单位是字节，Linux 等平台通常是 KiB。
+    divisor = 1024**2 if sys.platform == 'darwin' else 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor
 
 
 def stream_worker(name, partitioned, batch_size):
@@ -63,7 +74,7 @@ def stream_worker(name, partitioned, batch_size):
                 previous = row['ts']
             count += len(batch)
         elapsed = time.perf_counter() - started
-        peak = max(peak, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+        peak = max(peak, peak_rss_mb())
         return {'rows': count, 'seconds': elapsed, 'first_batch_seconds': first,
                 'rows_per_second': count / elapsed, 'batch_size': batch_size,
                 'baseline_rss_mb': baseline, 'peak_rss_mb': peak,
@@ -153,11 +164,25 @@ def environment(dsn):
         cur.execute('SELECT version(), current_setting(%s), current_setting(%s), current_setting(%s)',
                     ('shared_buffers', 'work_mem', 'enable_partition_pruning'))
         pg, buffers, work_mem, pruning = cur.fetchone()
-    cpu = next((line.split(':', 1)[1].strip() for line in Path('/proc/cpuinfo').read_text().splitlines()
-                if line.startswith('model name')), 'unknown')
+    cpu = platform.processor() or platform.machine() or 'unknown'
+    if sys.platform == 'darwin':
+        label = _command_output(['sysctl', '-n', 'machdep.cpu.brand_string'])
+        if label != 'unknown':
+            cpu = label
+    elif sys.platform.startswith('linux'):
+        try:
+            cpu = next((line.partition(':')[2].strip() for line in Path('/proc/cpuinfo').read_text().splitlines()
+                        if line.startswith('model name')), cpu)
+        except OSError:
+            pass
+    try:
+        memory_gb = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 1024**3
+    except (ValueError, OSError):
+        memory = _command_output(['sysctl', '-n', 'hw.memsize']) if sys.platform == 'darwin' else ''
+        memory_gb = int(memory) / 1024**3 if memory.isdigit() else None
     return {'postgresql': pg, 'python': platform.python_version(), 'platform': platform.platform(),
             'cpu': cpu, 'cpu_count': os.cpu_count(),
-            'memory_gb': os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') / 1024**3,
+            'memory_gb': memory_gb,
             'shared_buffers': buffers, 'work_mem': work_mem, 'enable_partition_pruning': pruning,
             'cache': 'ANALYZE 后预热一次，重复热/温缓存；流式任务按报告顺序执行',
             'storage': '由运行环境提供的 PostgreSQL 数据目录；本次报告补充实际介质'}
@@ -191,7 +216,7 @@ def write_report(output, report):
                          f'{item["queries"]["full_scan"]["seconds"]:.2f} |')
     lines += ['', '## 环境', '', '```json', json.dumps(report['environment'], ensure_ascii=False, indent=2),
               '```', '', '## 测量边界', '',
-              '- 客户端 RSS 由每次独立工作进程逐批读取 /proc/self/statm，并用 ru_maxrss 覆盖瞬时峰值；包含启动高水位，不计 PostgreSQL 服务端排序/缓存内存。',
+              '- 客户端 RSS 在独立工作进程中测量。Linux 优先读取 /proc/self/statm，其余环境用 ru_maxrss 作为基线。统计范围为 Python 客户端进程，峰值包含启动高水位。',
               '- 首批时间包含命名游标声明、规划、排序和首次 FETCH；大范围排序可能在首批之前处理大量数据。',
               '- 基准在服务端生成数据，不包含写入性能；所有表随机命名，每个规模结束即删除。',
               '- 计划反映当前版本/统计/缓存。顺序扫描可合理胜过索引，索引/分区效果必须按负载解读。',

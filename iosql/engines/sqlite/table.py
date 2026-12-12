@@ -91,9 +91,11 @@ from .const import (
     _TABLE_PARTS_SUBDIR,
 )
 from .query_util import (
+    SqlQuery,
     build_bucket_agg_query,
     build_bucket_stats_query,
     build_delete_query,
+    build_or_cases_subquery,
     build_select_cases_query,
     build_select_count_query,
     build_select_or_cases_query,
@@ -131,9 +133,6 @@ _SQLITE_TYPE_ALIASES = {
 }
 
 
-# 类型强校验只扫批次头部样本：类型冲突几乎必然在头部显形，且同路径依赖的
-# suggest_column_types 本身就按 n_suggest_check 采样推断，全量扫描只增加热路径成本
-_TYPE_CHECK_SAMPLE_ROWS = 1000
 _IOSQL_METADATA_TABLE_NAME = "_iosql_metadata"
 _METADATA_UNSET = object()
 _SQLITE_PARTITION_ROUTING = "sqlite_partition_routing"
@@ -228,12 +227,22 @@ class _TableQuery:
         return self._table._build_query_plan(self._query_spec)
 
     def to_list(self):
+        return self._select(self._query_spec.limit)
+
+    def one(self):
+        limit = self._table._normalize_limit(self._query_spec.limit)
+        rows = self._select(2 if limit is None else min(limit, 2))
+        if len(rows) > 1:
+            raise BadArgument('query.one() requires at most one row')
+        return rows[0] if rows else None
+
+    def _select(self, limit):
         where = self._table._compile_query_where(self._query_spec)
         return self._table.select(
             self._query_spec.columns,
             where=where,
             order_by=self._query_spec.order_by,
-            limit=self._query_spec.limit,
+            limit=limit,
             to_dict=True,
         )
 
@@ -1194,46 +1203,38 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     f'current={current_columns[column]} new={type_}'
                 )
 
-    def _ensure_contract_type_compatible(self, contract, rows):
+    def _ensure_contract_type_compatible(self, columns, rows):
         """evolve 语义三：契约已固化类型的列遇到不兼容数据时报错。
 
         放行规则：同型、数值互通(int/float)、数字写入 text 声明列
         （SQLite TEXT affinity 转换，既有宽松用法依赖此行为）。
         声明侧归一不到规范类型时跳过该列，回落宽松行为。
         """
-        declared = {
-            str(column).lower(): str(type_).lower()
-            for column, type_ in (contract.columns or {}).items()
-            if type_ is not None
-        }
+        declared = {}
+        for column, type_ in columns.items():
+            canonical = _canon_sqlite_type(type_)
+            if canonical is not None:
+                declared[str(column).lower()] = (type_, canonical)
         if not declared:
             return
-        inferred = set()
-        for row in rows[:_TYPE_CHECK_SAMPLE_ROWS]:
+        acceptable = {
+            'integer': {'integer', 'float'}, 'float': {'integer', 'float'},
+            'text': {'text', 'integer', 'float'}, 'blob': {'blob'},
+        }
+        for row in rows:
             for column, value in row.items():
                 if value is None:
                     continue
-                type_ = sqlite_type_of_value(value)
-                key = str(column).lower()
-                inferred.add((key, type_))
-        for column, type_ in sorted(inferred):
-            if column not in declared:
-                continue
-            declared_type = _canon_sqlite_type(declared[column])
-            inferred_type = _canon_sqlite_type(type_)
-            if declared_type is None or inferred_type is None:
-                continue
-            if declared_type == inferred_type:
-                continue
-            if declared_type in ('integer', 'float') and inferred_type in ('integer', 'float'):
-                continue
-            if declared_type == 'text' and inferred_type in ('integer', 'float'):
-                continue
-            raise BadArgument(
-                f"列 `{column}` 类型冲突：契约已固化为 {declared[column]}，"
-                f"本次数据为 {type_}。"
-                "修复: 转换数据类型，或重新声明契约 columns"
-            )
+                expected = declared.get(column) or declared.get(str(column).lower())
+                if expected is None:
+                    continue
+                declaration, canonical = expected
+                actual = sqlite_type_of_value(value)
+                if actual not in acceptable[canonical]:
+                    raise BadArgument(
+                        f"列 `{column}` 类型冲突：契约已固化为 {declaration}，"
+                        f"本次数据为 {actual}。修复: 转换数据类型，或重新声明契约 columns"
+                    )
 
     def _sync_contract_columns(self, createtable_meta):
         """evolve 语义二：动态加列后回写契约，保证 spec().columns 恒为实际 schema 的上确界。"""
@@ -1275,7 +1276,6 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 unknown = {field for row in data for field in row if field not in allowed}
                 if unknown:
                     raise SchemaConflict(f'严格 schema 禁止新增列: {sorted(unknown)}')
-            self._ensure_contract_type_compatible(contract, data)
             pk = pk if pk is not None else contract.primary_key
             partition = (self._resolve_date_key_partition(partition, contract)
                          if partition is not None else contract.to_partition())
@@ -1304,7 +1304,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         before_parts = set(self.table_parts())
         before_meta = self.get_table_meta()
         rows = data
-        self._ensure_pk_present(rows, pk)
+        self._ensure_pk_present(rows, pk, allow_null=contract is None)
 
         partitions_touched = self.do_insert_all(
             rows,
@@ -1337,19 +1337,20 @@ class Table(TimeseriesQueryMixin, BaseTable):
             return [None]
         return sorted({partition.get_key(row) for row in rows})
 
-    def _ensure_pk_present(self, rows, pk):
-        """主键列缺失必须显式报错：静默会让 single integer pk 走 rowid 自增。"""
+    def _ensure_pk_present(self, rows, pk, *, allow_null=False):
+        """契约写入要求提供非空标识，避免 SQLite 自动分配 INTEGER 主键。"""
         if not pk:
             return
         pk_fields = [pk] if isinstance(pk, str) else list(pk)
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            missing = [field for field in pk_fields if field not in row]
+            missing = [field for field in pk_fields
+                       if field not in row or (not allow_null and row[field] is None)]
             if missing:
                 raise BadArgument(
-                    f'row[{index}] 缺少主键字段 {missing}；'
-                    '修复: 每一行都补齐主键列的值（主键不允许省略）'
+                    f'row[{index}] 缺少主键字段 {missing} 或主键值为 NULL；'
+                    '修复: 每一行都填入非空主键值'
                 )
 
     def write(self, rows, mode=None, commit=True, **kwargs):
@@ -4860,23 +4861,26 @@ class Table(TimeseriesQueryMixin, BaseTable):
             )
             return self.delete_all()
 
-        meta = self.get_table_meta()
-        if not meta:
-            return 0
-
-        column_types = {key: item["type"] for key, item in meta["column_info"].items()}
-
-        w = self._build_where(where)
-
+        groups = self._build_where(where).delete_groups()
         # 与 compact/write 共用 _compact_lock：防止 compact 读取旧 segment 后
         # delete 已删行被重建的新 segment“复活”（P0-2）
         with self._mutation_lock():
-            total_deleted = 0
-            for cases in w.or_and_cases:
-                deleted = self._delete_and_cases(cases, column_types)
-                total_deleted += deleted
-
-        return total_deleted
+            meta = self.get_table_meta()
+            if not meta:
+                spec = self.spec()
+                if spec and spec.columns:
+                    build_or_cases_subquery(groups, spec.columns)
+                return 0
+            column_types = {key: item["type"] for key, item in meta["column_info"].items()}
+            # 完整编译后再访问物理文件。同一文件可能被多个组命中，只执行一次。
+            predicate = build_or_cases_subquery(groups, column_types)
+            if not predicate.sql:
+                raise BadArgument('delete 的 where 必须生成有效的谓词')
+            refs_by_key = {}
+            for cases in groups:
+                for ref in self._get_select_part_refs(cases):
+                    refs_by_key[self._segment_lookup_key(ref)] = ref
+            return self._delete_refs(refs_by_key.values(), predicate, column_types)
 
     def delete_all(self):
         """显式清空全表（不要求 confirm；危险操作请优先用 truncate(confirm=True)）。"""
@@ -4891,59 +4895,33 @@ class Table(TimeseriesQueryMixin, BaseTable):
         return WriteResult(partitions_touched=partitions)
 
     def _delete_all_count(self):
-        meta = self.get_table_meta()
-        if not meta:
-            return 0
-        column_types = {key: item["type"] for key, item in meta["column_info"].items()}
         with self._mutation_lock():
-            return self._delete_and_cases(None, column_types)
+            meta = self.get_table_meta()
+            if not meta:
+                return 0
+            column_types = {key: item["type"] for key, item in meta["column_info"].items()}
+            return self._delete_refs(self._get_select_part_refs(None), SqlQuery('', []), column_types)
 
-    def _delete_and_cases(self, cases, column_types):
-        """Delete rows matching And[Case..] from all relevant partitions."""
-        need_refs = self._get_select_part_refs(cases)
+    def _delete_refs(self, refs, predicate, column_types):
+        """持有表级写锁时，逐文件应用已验证的谓词。"""
         total_deleted = 0
         spec = self.spec()
         layout = spec.physical_layout if spec else PhysicalLayout()
+        count_query = build_select_count_query(_PART_DATA_TABLE_NAME, predicate)
+        delete_query = build_delete_query(_PART_DATA_TABLE_NAME, predicate)
 
-        with self._mutation_lock():
-            for ref in need_refs:
-                self._ensure_ref_file_present(ref)
-                part_dbfile = self._get_part_dbfile(ref.part_key)
-                with self._part_db(part_dbfile, auto_commit=True) as db:
-                    part_table = db[_PART_DATA_TABLE_NAME]
-
-                    select_query = build_select_count_query(
-                        _PART_DATA_TABLE_NAME, cases, column_types
-                    )
-                    count_before = part_table.query(
-                        select_query.sql,
-                        params=select_query.params,
-                    )
-                    count = dict(count_before[0])["COUNT(*)"] if count_before else 0
-
-                    if count > 0:
-                        delete_query = build_delete_query(
-                            _PART_DATA_TABLE_NAME, cases, column_types
-                        )
-                        logger.debug(
-                            f"{part_dbfile}: DELETE: {delete_query.sql}; "
-                            f"params={delete_query.params}"
-                        )
-                        # 显式 commit=True：不能依赖共享 auto_commit（并发读会把它翻成
-                        # False，连接归还时 rollback 导致删除丢失，P0-1）
-                        db[_PART_DATA_TABLE_NAME].execute_params(
-                            delete_query.sql,
-                            delete_query.params,
-                            commit=True,
-                        )
-                        total_deleted += count
-                if count > 0 and ref.segment_id >= 0:
-                    self._refresh_segment_info(
-                        ref.logical_part,
-                        ref.segment_id,
-                        ref.part_key,
-                        layout,
-                    )
+        for ref in refs:
+            self._ensure_ref_file_present(ref)
+            with self._part_db(ref.path, auto_commit=True) as db:
+                part_table = db[_PART_DATA_TABLE_NAME]
+                rows = part_table.query(count_query.sql, params=count_query.params)
+                count = rows[0][0]
+                if count > 0:
+                    # 并发读可能改变共享 auto_commit，删除需要显式提交。
+                    part_table.execute_params(delete_query.sql, delete_query.params, commit=True)
+                    total_deleted += count
+            if count > 0 and ref.segment_id >= 0:
+                self._refresh_segment_info(ref.logical_part, ref.segment_id, ref.part_key, layout)
 
         return total_deleted
 
@@ -4965,6 +4943,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
         with self._mutation_lock():
             meta = self.get_table_meta()
+            if contract:
+                # 另一写入者可能刚刚固化新列，校验须使用锁内的最新类型。
+                columns = dict(contract.columns)
+                for column, info in (meta or {}).get('column_info', {}).items():
+                    columns.setdefault(column, info['type'])
+                self._ensure_contract_type_compatible(columns, data)
             part_obj = partition if partition is not None else self._partition
             if part_obj is None and meta and meta.get('partition'):
                 part_obj = Partition.from_meta(meta['partition'])

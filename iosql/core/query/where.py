@@ -67,6 +67,11 @@ class Where(object):
     def or_and_cases(self):
         return self._or_and_cases
 
+    def delete_groups(self):
+        if not self._or_and_cases or any(not group for group in self._or_and_cases):
+            raise BadArgument('delete 的 where 和每个 OR 分组都必须有条件，请用 delete_all() 清空表')
+        return self._or_and_cases
+
     def _parse_sequence_where(self, where):
         """把列表条件解析为 Or[And[Case]]。"""
         if not where:

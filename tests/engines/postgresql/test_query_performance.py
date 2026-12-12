@@ -357,5 +357,6 @@ def test_numeric_symbols_bound_in_values(pg_factory):
     t = pg_factory(pk=['symbol', 'ts'], time='ts', symbol_column='symbol',
                    columns={'symbol': 'integer', 'ts': 'integer', 'venue': 'text'})
     t.write([{'symbol': n, 'ts': n, 'venue': 'X'} for n in (1, 2)])
-    assert [row['symbol'] for row in t.latest(symbols=['2', '1', '2']).to_list()] == [2, 1, 2]
-    assert [row['symbol'] for row in t.latest(symbols=['2', '1'], by=['symbol', 'venue']).to_list()] == [2, 1]
+    requested = ['2', '1', '02', '2']
+    assert [row['symbol'] for row in t.latest(symbols=requested).to_list()] == [2, 1]
+    assert [row['symbol'] for row in t.latest(symbols=requested, by=['symbol', 'venue']).to_list()] == [2, 1]

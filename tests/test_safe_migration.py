@@ -502,7 +502,7 @@ def test_cli_specs_uses_unified_migration(tmp_path, invoke_separate):
         '--verify', 'row-count', '--temp-dir', str(tmp_path / 'temporary'), '--lock-timeout', '0.1',
     )
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload['published'] and payload['verified']
     assert payload['tables'][0]['target_spec']['partition']['kind'] == 'range'
     with Database(uri(tmp_path / 'target', 'parquet')) as target:

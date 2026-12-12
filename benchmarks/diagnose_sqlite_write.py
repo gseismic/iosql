@@ -38,6 +38,7 @@ from iosql.utils.mysqlite import Database as MyDatabase  # noqa: E402
 from iosql.utils.mysqlite import table as low_table  # noqa: E402
 from iosql.utils.mysqlite.const import _DEFAULT_PRAGMA  # noqa: E402
 from iosql.utils.mysqlite.sql import group_rows_by_keys  # noqa: E402
+from benchmarks.benchmark_write import filesystem_info  # noqa: E402
 
 
 def fast_groups(rows):
@@ -301,9 +302,7 @@ def main():
         "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, text=True).strip(),
         "environment": {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
                         "platform": platform.platform(), "root": str(args.root.resolve()),
-                        "mount": subprocess.check_output(
-                            ["findmnt", "-no", "SOURCE,FSTYPE,TARGET", "-T", str(args.root)], text=True,
-                        ).strip()},
+                        "mount": filesystem_info(args.root)},
         "profiled": args.profile, "suite": args.suite, "runs": [], "summary": [],
         "data_formula": "id + fractional floats; ((id*(column*2+1)+column*97)&0xFFFF)/100",
     }

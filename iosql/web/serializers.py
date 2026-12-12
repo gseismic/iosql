@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import decimal
 import math
@@ -15,6 +16,21 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Optional
 
 from iosql.spec import TableContract, format_partition_spec
+
+MAX_SAFE_JS_INTEGER = 2**53 - 1
+
+
+def serialize_blob(value):
+    return {"base64": base64.b64encode(value).decode("ascii")}
+
+
+def serialize_row(row):
+    """原样保留浏览器安全范围之外的整数和二进制列。"""
+    return {
+        column: str(value) if type(value) is int and abs(value) > MAX_SAFE_JS_INTEGER
+        else to_jsonable(value)
+        for column, value in row.items()
+    }
 
 
 def to_jsonable(value: Any) -> Any:
@@ -25,8 +41,8 @@ def to_jsonable(value: Any) -> Any:
         # Starlette JSONResponse 以 allow_nan=False 渲染，inf/nan 会在响应期
         # 抛 ValueError 造成 500，这里统一归一为 null（SQLite NaN 入库即为 NULL）
         return value if math.isfinite(value) else None
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return serialize_blob(bytes(value))
     if isinstance(value, decimal.Decimal):
         converted = float(value)
         return converted if math.isfinite(converted) else None

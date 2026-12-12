@@ -2097,20 +2097,16 @@ class Table(PostgreSQLQueryMixin, BaseTable):
             )
             return self.delete_all()
 
-        where_sql, params = self._where_sql(where, self._column_types())
-        if not where_sql:
-            raise BadArgument(
-                'delete: where 不能为空（[]/{}/""）；'
-                '删除全表请显式调用 delete_all()'
-            )
+        groups = self._build_where(where).delete_groups()
+        predicate = build_or_cases_subquery(groups, self._column_types())
 
         query = sql.SQL('DELETE FROM {} WHERE {}').format(
             _pg_identifier_sql(self._table_name),
-            sql.SQL(where_sql),
+            sql.SQL(_rewrite_placeholders(predicate.sql)),
         )
         with self._transaction(not getattr(self, '_iosql_migration_owned', False)) as conn:
             with conn.cursor() as cursor:
-                cursor.execute(query, params)
+                cursor.execute(query, predicate.params)
                 return cursor.rowcount
     
     def delete_all(self):

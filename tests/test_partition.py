@@ -1,6 +1,5 @@
 import pytest
 import os
-import shutil
 from iosql.partition import DurationPartition, CalendarPartition, Partition
 from iosql import Database
 
@@ -185,20 +184,9 @@ class TestPartitionFromMeta:
             Partition.from_meta(meta)
 
 
-TEST_DB_DIR = '/tmp/test_partition_db'
-
-@pytest.fixture(autouse=True)
-def cleanup():
-    if os.path.exists(TEST_DB_DIR):
-        shutil.rmtree(TEST_DB_DIR)
-    yield
-    if os.path.exists(TEST_DB_DIR):
-        shutil.rmtree(TEST_DB_DIR)
-
-
 class TestSQLiteWithPartition:
-    def test_insert_with_duration_partition(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_insert_with_duration_partition(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms=86400000, ts_col='timestamp')
 
         data = [
@@ -209,11 +197,11 @@ class TestSQLiteWithPartition:
 
         db['kline'].insert_all(data, pk=['timestamp', 'symbol'], partition=partition)
 
-        assert os.path.exists(f'{TEST_DB_DIR}/kline.sqlite3/kline/data/1705276800000.sqlite3')
-        assert os.path.exists(f'{TEST_DB_DIR}/kline.sqlite3/kline/data/1705363200000.sqlite3')
+        assert os.path.exists(f'{tmp_path}/kline.sqlite3/kline/data/1705276800000.sqlite3')
+        assert os.path.exists(f'{tmp_path}/kline.sqlite3/kline/data/1705363200000.sqlite3')
 
-    def test_select_with_duration_partition(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_select_with_duration_partition(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms=86400000, ts_col='timestamp')
 
         data = [
@@ -227,8 +215,8 @@ class TestSQLiteWithPartition:
 
         assert len(result) == 3
 
-    def test_table_parts_after_insert(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_table_parts_after_insert(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms=86400000, ts_col='timestamp')
 
         data = [
@@ -241,8 +229,8 @@ class TestSQLiteWithPartition:
 
         assert sorted(parts) == [1705276800000, 1705363200000]
 
-    def test_duration_partition_alias(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_duration_partition_alias(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [
@@ -255,8 +243,8 @@ class TestSQLiteWithPartition:
         assert len(result) == 1
         assert result[0]['symbol'] == 'AAPL'
 
-    def test_hourly_partition(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_hourly_partition(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms='1hour', ts_col='timestamp')
 
         data = [
@@ -271,8 +259,8 @@ class TestSQLiteWithPartition:
         assert 1705276800000 in parts
         assert 1705280400000 in parts
 
-    def test_composite_pk_with_partition(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/order_items.sqlite3')
+    def test_composite_pk_with_partition(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/order_items.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='created_at')
 
         data = [
@@ -286,8 +274,8 @@ class TestSQLiteWithPartition:
         result = db['order_items'].select_all('*', where=None)
         assert len(result) == 3
 
-    def test_replace_with_partition(self):
-        db = Database(f'sqlite3:///{TEST_DB_DIR}/kline.sqlite3')
+    def test_replace_with_partition(self, tmp_path):
+        db = Database(f'sqlite3://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [
@@ -304,10 +292,10 @@ class TestSQLiteWithPartition:
         assert len(result) == 1
         assert result[0]['close'] == 190.0
 
-    def test_multiple_intervals(self):
+    def test_multiple_intervals(self, tmp_path):
         intervals = ['1min', '5min', '15min', '30min', '60min', '1hour', '4hour', '1day', '1week']
         for i, interval in enumerate(intervals):
-            db = Database(f'sqlite3:///{TEST_DB_DIR}/test_{i}.sqlite3')
+            db = Database(f'sqlite3://{tmp_path}/test_{i}.sqlite3')
             partition = DurationPartition(interval_ms=interval, ts_col='ts')
 
             data = [{'ts': 1705276800000, 'value': interval}]

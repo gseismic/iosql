@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
         ),
     ],
 )
-def test_example_is_self_contained(script, expected):
+def test_example_is_self_contained(tmp_path, script, expected):
     env = dict(os.environ)
     for name in [
         "IOSQL_EXISTING_URI",
@@ -62,9 +63,11 @@ def test_example_is_self_contained(script, expected):
         if value
     )
 
+    isolated = tmp_path / Path(script).name
+    shutil.copy2(PROJECT_ROOT / script, isolated)
     result = subprocess.run(
-        [sys.executable, script],
-        cwd=PROJECT_ROOT,
+        [sys.executable, str(isolated)],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,

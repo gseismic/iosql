@@ -25,10 +25,12 @@
 """
 from __future__ import annotations
 
+import base64
 import csv
 import datetime
 import decimal
 import json
+import hashlib
 import logging
 import math
 import time
@@ -61,6 +63,9 @@ from iosql.spec import parse_partition_spec
 from .deps import require_write_mode
 from .errors import AppError
 from .serializers import (
+    MAX_SAFE_JS_INTEGER,
+    serialize_blob,
+    serialize_row,
     to_jsonable,
     serialize_contract,
     serialize_layout_report,
@@ -101,8 +106,6 @@ CHART_STREAM_BATCH_ROWS = 2048
 MAX_CHART_GROUPS = 32
 MAX_CHART_SYMBOLS = MAX_CHART_GROUPS
 MAX_CHART_CATEGORIES = 1000
-MAX_SAFE_JS_INTEGER = 2**53 - 1
-
 EXPORT_BATCH_SIZE = 5000
 
 # 行数缓存 TTL（秒）：Overview 首屏懒加载 count_rows，60s 内复用
@@ -438,9 +441,75 @@ def fast_row_count(table: Any) -> int:
         return total
 
 
+def _page_cursor(context, values, part=None):
+    payload = dict(context, values=values, part=part)
+    # 整数放在客户端原样回传的文本内部，由 Python 精确解码。
+    wire = json.dumps(payload, default=serialize_blob, separators=(',', ':')).encode('utf-8')
+    return 'v1.' + base64.urlsafe_b64encode(wire).decode('ascii')
+
+
+def _read_page_cursor(cursor, context):
+    if cursor is None:
+        return None, None
+    legacy = not isinstance(cursor, str)
+    part = None
+    if not legacy:
+        try:
+            version, token = cursor.split('.', 1)
+            if version != 'v1':
+                raise ValueError('cursor version')
+            payload = json.loads(base64.b64decode(token, altchars=b'-_', validate=True))
+        except (ValueError, UnicodeError, RecursionError):
+            raise _bad_request('非法分页游标', hint='请原样回传上一页 next_cursor') from None
+        if not isinstance(payload, dict) or any(payload.get(key) != value for key, value in context.items()):
+            raise AppError(detail='分页游标已失效或不匹配当前排序',
+                           hint='请重新从首页浏览', status=409)
+        values, part = payload.get('values'), payload.get('part')
+    elif 'layout' in context:
+        if (not isinstance(cursor, dict) or cursor.get('version') != 1
+                or any(cursor.get(key) != context[key] for key in ('layout', 'order', 'direction'))):
+            raise AppError(detail='分页游标已失效或不匹配当前排序',
+                           hint='请重新从首页浏览', status=409)
+        values, part = cursor.get('values'), cursor.get('part')
+    else:
+        values = cursor
+
+    if (not isinstance(values, list) or len(values) != len(context['order'])
+            or ('layout' in context and not isinstance(part, str))):
+        raise _bad_request('非法分页游标', hint='请原样回传上一页 next_cursor')
+    if any(value is None for value in values):
+        raise _bad_request('cursor 含 NULL，keyset 分页无法继续', hint='请选择不含 NULL 的排序列')
+    parsed = []
+    for value in values:
+        if not legacy and isinstance(value, dict) and set(value) == {'base64'}:
+            try:
+                value = base64.b64decode(value['base64'], validate=True)
+            except (TypeError, ValueError):
+                raise _bad_request('非法二进制游标值', hint='请原样回传上一页 next_cursor') from None
+        if not isinstance(value, (int, float, str, bytes)):
+            raise _bad_request('非法分页游标值', hint='请原样回传上一页 next_cursor')
+        if type(value) is int and (not -(2**63) <= value < 2**63
+                                   or legacy and abs(value) > MAX_SAFE_JS_INTEGER):
+            raise _bad_request('分页游标无法保留整数精度', hint='请重新从首页浏览')
+        parsed.append(value)
+    return parsed, part
+
+
+def _page_conditions(order_cols, direction, values):
+    expr = prefix = None
+    for column, value in zip(order_cols, values):
+        literal = {'type': 'const', 'value': value}
+        branch = Case(column, '<' if direction == 'desc' else '>', literal)
+        if prefix is not None:
+            branch = prefix * branch
+        expr = branch if expr is None else expr + branch
+        equal = Case(column, '=', literal)
+        prefix = equal if prefix is None else prefix * equal
+    return expr, prefix
+
+
 def physical_page(table, order_cols, direction, user_expr, cursor, limit):
     """局部主键布局把物理文件加入排序身份，合法重复行仍能逐一翻页。"""
-    import hashlib
     from ..coordination import operation
     from ..engines.sqlite.query_util import build_select_or_cases_query
 
@@ -451,18 +520,8 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         tokens = [(str(ref.part_key), ref.generation) for ref in refs]
         version = (getattr(table, '_iosql_generation', None), getattr(table, '_iosql_namespace_revision', None))
         layout = hashlib.sha256(json.dumps((tokens, version)).encode()).hexdigest()
-        values = None
-        part = None
-        if cursor is not None:
-            if (not isinstance(cursor, dict) or cursor.get('version') != 1
-                    or cursor.get('layout') != layout
-                    or cursor.get('order') != order_cols or cursor.get('direction') != direction):
-                raise AppError(detail='分页游标已失效或不匹配当前排序',
-                               hint='文件布局已变化或游标无效，请重新从首页浏览', status=409)
-            values, part = cursor.get('values'), cursor.get('part')
-            if (not isinstance(values, list) or len(values) != len(order_cols)
-                    or any(value is None for value in values) or not isinstance(part, str)):
-                raise _bad_request('非法分页游标', hint='请原样回传上一页 next_cursor')
+        context = {'table': table.table_name, 'layout': layout, 'order': order_cols, 'direction': direction}
+        values, part = _read_page_cursor(cursor, context)
         columns = table.spec().columns
         candidates = []
         sort_key = table._row_sort_key(table._parse_order_by(order))
@@ -470,15 +529,8 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         for ref in refs:
             token = str(ref.part_key)
             expr = None
-            prefix = None
             if values is not None:
-                for column, value in zip(order_cols, values):
-                    branch = Case(column, '<' if reverse else '>', value)
-                    if prefix is not None:
-                        branch = prefix * branch
-                    expr = branch if expr is None else expr + branch
-                    equal = Case(column, '=', value)
-                    prefix = equal if prefix is None else prefix * equal
+                expr, prefix = _page_conditions(order_cols, direction, values)
                 if (token < part if reverse else token > part):
                     expr = expr + prefix
             if user_expr is not None:
@@ -498,11 +550,10 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         next_cursor = None
         if len(candidates) > limit:
             row, token = selected[-1]
-            next_cursor = {'version': 1, 'layout': layout, 'order': order_cols,
-                           'direction': direction, 'values': [row[column] for column in order_cols],
-                           'part': token}
+            next_cursor = _page_cursor(context, [row[column] for column in order_cols], token)
         rows = [row for row, _ in selected]
-        return {'columns': list(rows[0]) if rows else list(columns), 'rows': rows,
+        return {'columns': list(rows[0]) if rows else list(columns),
+                'rows': [serialize_row(row) for row in rows],
                 'next_cursor': next_cursor,
                 'order_by': ', '.join(f'{column} {direction}' for column in order_cols)}
 
@@ -765,39 +816,13 @@ def _register_read_routes(app: FastAPI) -> None:
         where_expr: Any = user_expr
         if spec.segment or (spec.partition and spec.partition.column not in pk_cols):
             return physical_page(table, order_cols, direction, user_expr, body.cursor, limit)
-        if body.cursor is not None:
-            if not isinstance(body.cursor, (list, tuple)):
-                raise _bad_request(
-                    "cursor 必须是数组",
-                    hint=f"游标为首页响应 next_cursor 原样回传的列表，长度应为 {len(order_cols)}",
-                )
-            vals = list(body.cursor)
-            if len(vals) != len(order_cols):
-                raise _bad_request(
-                    f"cursor 长度 {len(vals)} 与排序键 {len(order_cols)} 列不一致",
-                    hint=f"order_cols={order_cols}；请原样回传上一页 next_cursor",
-                )
-            if any(v is None for v in vals):
-                raise _bad_request(
-                    "cursor 含 NULL，keyset 分页无法继续",
-                    hint=f"排序键 {order_cols} 的游标值不能为 NULL；请更换排序列或过滤 NULL 行",
-                )
-            strict_op = "<" if direction == "desc" else ">"
-            eq_op = "=="
-            expr: Any = None
-            prefix_eq: Any = None
-            for i, c in enumerate(order_cols):
-                branch: Any = Case(c, strict_op, vals[i])
-                if prefix_eq is not None:
-                    branch = prefix_eq * branch
-                expr = branch if expr is None else expr + branch
-                eq_i = Case(c, eq_op, vals[i])
-                prefix_eq = eq_i if prefix_eq is None else prefix_eq * eq_i
-            if user_expr is not None:
-                # CaseExpression 的 `*` 已覆盖 Case×CaseExpression 组合，
-                # 用户条件（含 or 嵌套）与 keyset 游标链 AND 相乘
-                expr = user_expr * expr
-            where_expr = expr
+        context = {'table': name, 'order': order_cols, 'direction': direction,
+                   'generation': getattr(table, '_iosql_generation', None),
+                   'namespace': getattr(table, '_iosql_namespace_revision', None)}
+        values, _ = _read_page_cursor(body.cursor, context)
+        if values is not None:
+            expr, _ = _page_conditions(order_cols, direction, values)
+            where_expr = expr if user_expr is None else user_expr * expr
         rows = table.select(
             "*", where=where_expr, order_by=applied,
             limit=limit + 1, to_dict=True,
@@ -805,11 +830,11 @@ def _register_read_routes(app: FastAPI) -> None:
         next_cursor = None
         if len(rows) > limit:
             rows = rows[:limit]
-            next_cursor = [rows[-1].get(c) for c in order_cols]
+            next_cursor = _page_cursor(context, [rows[-1][column] for column in order_cols])
         columns = list(rows[0].keys()) if rows else table_columns(table, spec)
         return {
             "columns": columns,
-            "rows": rows,
+            "rows": [serialize_row(row) for row in rows],
             "next_cursor": next_cursor,
             "order_by": applied,
         }
@@ -871,7 +896,7 @@ def _register_read_routes(app: FastAPI) -> None:
             list(rows[0].keys()) if rows
             else (list(body.columns) if isinstance(body.columns, list) else [])
         )
-        return {"rows": rows, "columns": columns, "truncated": truncated}
+        return {"rows": [serialize_row(row) for row in rows], "columns": columns, "truncated": truncated}
 
     @app.post("/api/table/{name}/latest")
     def post_latest(name: str, body: LatestBody, request: Request) -> dict:
@@ -895,7 +920,7 @@ def _register_read_routes(app: FastAPI) -> None:
             where=comps,
             session=body.session,
         )
-        return {"rows": fluent.to_list()}
+        return {"rows": [serialize_row(row) for row in fluent.to_list()]}
 
     @app.get("/api/table/{name}/chart")
     def get_chart(name: str, request: Request,
@@ -1540,6 +1565,8 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 def _csv_safe(value: Any) -> Any:
     """CSV 公式注入防护：危险前缀的文本前加单引号，强制按文本解析。"""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "base64:" + serialize_blob(bytes(value))["base64"]
     if isinstance(value, str) and value[:1] in _CSV_FORMULA_PREFIXES:
         return "'" + value
     return value

@@ -111,6 +111,16 @@ def connect_control(uri, timeout=30.0):
     return connection
 
 
+def database_identity(connection):
+    """使用角色可读的库和实例信息，兼容连接到同一实例的主机名及套接字别名。"""
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            SELECT oid, datname, pg_catalog.pg_postmaster_start_time(), pg_catalog.current_setting('port')
+            FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()
+        """)
+        return cursor.fetchone()
+
+
 class PostgreSQLCoordinator:
     def __init__(self, resource):
         self.resource = resource

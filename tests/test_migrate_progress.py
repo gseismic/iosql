@@ -155,7 +155,10 @@ def test_interruption_stops_progress_without_reporting_success(tmp_path, invoke_
 @pytest.mark.parametrize('rich_help', [True, False])
 def test_help_examples_can_be_copied_and_executed(tmp_path, invoke_separate, monkeypatch, rich_help):
     if not rich_help:
-        monkeypatch.setattr(typer.core, 'rich', None)
+        if hasattr(typer.core, 'HAS_RICH'):
+            monkeypatch.setattr(typer.core, 'HAS_RICH', False)
+        else:
+            monkeypatch.setattr(typer.core, 'rich', None)
     monkeypatch.chdir(tmp_path)
     _source(tmp_path / 'src')
     help_result = invoke_separate(app, 'migrate', '--help')

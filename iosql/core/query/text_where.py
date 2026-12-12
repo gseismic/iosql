@@ -175,7 +175,7 @@ class _TextWhereParser:
         op = self._expect("OP").value
         if op not in _COMPARISON_OPS:
             raise BadArgument(f"Unsupported op `{op}` in text where")
-        return Case(field, op, self._parse_value())
+        return Case(field, op, {'type': 'const', 'value': self._parse_value()})
 
     def _parse_value(self):
         token = self._peek()

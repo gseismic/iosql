@@ -38,6 +38,21 @@ OMITTED = _Omitted()
 _LAYOUT_FIELDS = {'partition', 'segment', 'physical_layout', 'force_partition'}
 
 
+def _common_directory(left, right):
+    try:
+        return Path(os.path.commonpath((left, right)))
+    except ValueError:  # Windows 不同盘符或共享卷没有公共目录。
+        return None
+
+
+def _check_postgresql_databases(source_connection, target_connection):
+    from .coordination_postgresql import database_identity
+
+    if source_connection is not None and target_connection is not None:
+        if database_identity(source_connection) == database_identity(target_connection):
+            raise BadArgument('源库与目标库连接到同一个 PostgreSQL 数据库；请指定新的目标库')
+
+
 @dataclass
 class PlannedTable:
     source: object
@@ -585,10 +600,7 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
             raise UnsafeOperation('源/目标库目录不能是符号链接')
     if source_resource.path is not None and target_path_text not in (None, ':memory:'):
         target_path = Path(os.path.realpath(target_path_text))
-        try:
-            common = Path(os.path.commonpath((source_resource.path, target_path)))
-        except ValueError:  # Windows 不同盘符没有共同路径。
-            common = None
+        common = _common_directory(source_resource.path, target_path)
         if (_same_database and source_resource.path == target_path
                 and isinstance(tables, dict) and set(tables) & set(tables.values())):
             raise BadArgument('repartition_to requires a different target uri or table')
@@ -634,10 +646,14 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
         raise BadArgument('temp_dir 不能位于目标库内，请选择源库管理目录或独立目录')
     if source_item.backend == 'memory' or target_item.backend == 'memory':
         raise BadArgument('安全迁移需要持久数据库 URI')
-    if source_item.key == target_item.key and not _same_database:
+    both_postgresql = source_item.backend == target_item.backend == 'postgresql'
+    same_resource = source_item.key == target_item.key
+    if (same_resource and not _same_database
+            and (not both_postgresql or source_uri == target_uri or
+                 (dry_run and source_item.identity_known and target_item.identity_known))):
         raise BadArgument('源库与目标库不能相同；请指定新的目标库')
     if source_item.path and target_item.path:
-        common = Path(os.path.commonpath((source_item.path, target_item.path)))
+        common = _common_directory(source_item.path, target_item.path)
         if common in (source_item.path, target_item.path) and not (
                 _same_database and source_item.key == target_item.key):
             raise BadArgument('目标库不能位于源库内部，源库也不能位于目标库内部')
@@ -651,7 +667,7 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
         if owner.uri != source_uri:
             raise UnsafeOperation('源对象 URI 在迁移预检后发生变化，请重新发起迁移')
         mapping = _mapping(owner, tables)
-        if source_item.key == target_item.key and set(mapping) & set(mapping.values()):
+        if _same_database and same_resource and set(mapping) & set(mapping.values()):
             raise BadArgument('repartition_to requires a different target uri or table')
         _check_names(mapping, target_item.backend)
         planned = _plan(owner, mapping, specs, target_uri, verify, dry_run, operation_id)
@@ -662,7 +678,7 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
         try:
             emit('phase', message='等待源库锁并检查迁移计划')
             with lease(source_uri, recover=not dry_run, timeout=(
-                    0.0 if dry_run else max(0.0, lock_deadline - time.monotonic()))):
+                    0.0 if dry_run else max(0.0, lock_deadline - time.monotonic()))) as entry:
                 if owner.uri != source_uri:
                     raise UnsafeOperation('源对象 URI 在迁移预检后发生变化，请重新发起迁移')
                 with operation(owner, uri=source_uri, recover=not dry_run):
@@ -672,10 +688,27 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
                         stage = 'planning'
                         plans = plan_sources()
                     if dry_run:
+                        if both_postgresql and not (source_item.identity_known and target_item.identity_known):
+                            warnings.warn(
+                                '迁移预览不连接目标，无法核实 PostgreSQL service、多主机或默认连接参数的库身份。'
+                                '正式迁移会核实实际连接。',
+                                RuntimeWarning, stacklevel=2,
+                            )
                         for plan in plans:
                             plan.result.source_rows = _count_rows(plan, 'source', plan.source.count_rows)
                             plan.result.batches = math.ceil(plan.result.source_rows / batch_size)
                         return aggregate if isinstance(owner, Database) else aggregate.tables[0]
+                    if both_postgresql and not _same_database:
+                        from .coordination_postgresql import connect_control
+
+                        source_connection = getattr(entry.coordinator, 'connection', None)
+                        if source_connection is not None:
+                            # 先比较实际身份，避免别名指向同一库时尝试取第二个独占锁。
+                            remaining = max(0.0, lock_deadline - time.monotonic())
+                            with closing(connect_control(target_uri, remaining)) as target_connection:
+                                _check_postgresql_databases(source_connection, target_connection)
+                        if same_resource:
+                            raise BadArgument('源库和目标库的 PostgreSQL 参数得到相同协调身份，请显式指定各自位置')
         except DatabaseBusy as exc:
             if dry_run:
                 raise
@@ -691,14 +724,17 @@ def migrate(owner, target_uri, tables=None, mode='append', batch_size=10_000,
             stack.enter_context(operation(owner, uri=source_uri))
             stage = 'planning'
             emit('phase', message='检查迁移计划与源表')
+            source_control = getattr(entries[source_item.key].coordinator, 'connection', None)
+            coordinator = entries[target_item.key].coordinator
+            if both_postgresql and not _same_database:
+                _check_postgresql_databases(source_control, getattr(coordinator, 'connection', None))
             plans = plan_sources()
             source = None
             if source_item.backend == 'postgresql' and not dry_run:
                 stage = 'locking-source'
                 from .migration_postgresql import SourceSnapshot
                 source = stack.enter_context(SourceSnapshot(
-                    source_uri, plans, max(0.0, lock_deadline - time.monotonic())))
-            coordinator = entries[target_item.key].coordinator
+                    source_uri, plans, max(0.0, lock_deadline - time.monotonic()), source_control))
             if hasattr(owner, '_new_migration_target'):
                 factory = owner._new_migration_target
             else:
@@ -813,8 +849,10 @@ def publish_snapshot(source_uri, target_uri, *, lock_timeout=30.0):
     if resource(source_uri).backend not in ('sqlite', 'sqlite3', 'parquet'):
         raise BadArgument('目录快照仅支持本地数据库')
     source_item, target_item = resource(source_uri), resource(target_uri)
-    if source_item.key == target_item.key or Path(os.path.commonpath(
-            (source_item.path, target_item.path))) in (source_item.path, target_item.path):
+    if target_item.path is None:
+        raise BadArgument('目录快照仅支持本地数据库')
+    if source_item.key == target_item.key or _common_directory(
+            source_item.path, target_item.path) in (source_item.path, target_item.path):
         raise BadArgument('快照源和目标目录不能相同或互相包含')
     operation_id = uuid.uuid4().hex
     publisher = None

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -44,37 +45,36 @@ def _demo_database(path):
                       "date": f"2025-01-0{i + 1}", "compact_date": f"2025010{i + 1}"} for i in range(3)])
 
 
+@contextmanager
+def _serve_web(db_path, mode):
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(f"sqlite://{db_path}", mode), log_level="error", lifespan="on"
+    ))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not server.started:
+            pytest.fail("测试 Web 服务未能启动")
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+
+
 @pytest.fixture(scope="module")
 def web_servers(tmp_path_factory):
     """使用独立临时库及回环端口，测试不会访问用户库。"""
     db_path = tmp_path_factory.mktemp("browser-db") / "demo.iosql"
     _demo_database(db_path)
-    running = []
-    urls = {}
-    try:
-        for mode in ("readonly", "write"):
-            sock = socket.socket()
-            sock.bind(("127.0.0.1", 0))
-            sock.listen(128)
-            server = uvicorn.Server(uvicorn.Config(
-                create_app(f"sqlite://{db_path}", mode), log_level="error", lifespan="on"
-            ))
-            thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-            thread.start()
-            running.append((server, thread, sock))
-            deadline = time.monotonic() + 10
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            if not server.started:
-                pytest.fail("测试 Web 服务未能启动")
-            urls[mode] = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        yield urls
-    finally:
-        for server, thread, _ in running:
-            server.should_exit = True
-            thread.join(timeout=10)
-        for _, _, sock in running:
-            sock.close()
+    with ExitStack() as stack:
+        yield {mode: stack.enter_context(_serve_web(db_path, mode)) for mode in ("readonly", "write")}
 
 
 @pytest.fixture(scope="module")
@@ -93,6 +93,37 @@ def page(browser):
     page = context.new_page()
     yield page
     context.close()
+
+
+@pytest.fixture(scope="module")
+def precision_web_url(tmp_path_factory):
+    db_path = tmp_path_factory.mktemp("precision-db") / "demo.iosql"
+    with Database(f"sqlite://{db_path}") as db:
+        for name, segment in (("flat", None), ("segmented", Segment.rows(max_rows=43))):
+            table = db.table(name, pk=["id"], segment=segment, order_key="id",
+                             columns={"id": "integer", "payload": "blob"})
+            table.write([{"id": 2**53 + 2 + offset, "payload": b"\xff\x00"} for offset in range(203)])
+    with _serve_web(db_path, "readonly") as url:
+        yield url
+
+
+@pytest.mark.parametrize("table", ["flat", "segmented"])
+def test_browse_large_integer_cursors_in_both_directions(page, precision_web_url, table):
+    page.goto(precision_web_url)
+    page.get_by_role("link", name=f"打开 {table} 的数据").click()
+    page.get_by_role("combobox", name="每页行数").select_option("100")
+    ids = page.locator(".browse-table tbody tr.clickable td:first-child")
+    next_page = page.get_by_role("button", name="下一页")
+    values = [str(2**53 + 2 + offset) for offset in range(203)]
+    for order in (values, values[::-1]):
+        for start in range(0, len(order), 100):
+            playwright.expect(ids).to_have_text(order[start:start + 100])
+            if start + 100 < len(order):
+                next_page.click()
+        playwright.expect(next_page).to_be_disabled()
+        if order is values:
+            page.locator('.browse-table th[aria-sort="ascending"]').click()
+    playwright.expect(page.locator(".browse-table tbody tr.clickable td:nth-child(2)").first).to_contain_text("/wA=")
 
 
 def test_data_and_overview_load_expensive_statistics_only_on_demand(page, web_servers):

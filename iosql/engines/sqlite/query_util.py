@@ -259,10 +259,9 @@ def build_select_primary_keys_query(part_table_name, fields, rows, pk, column_ty
     )
 
 
-def build_select_count_query(part_table_name, cases, column_types):
+def build_select_count_query(part_table_name, predicate):
     """内部计数查询：字段为固定的 COUNT(*)，不经过用户 fields 白名单。"""
-    where = build_and_cases_subquery(cases, column_types)
-    return _build_select_with_where(part_table_name, 'COUNT(*)', where)
+    return _build_select_with_where(part_table_name, 'COUNT(*)', predicate)
 
 
 def build_select_exists_query(part_table_name, cases, column_types):
@@ -276,13 +275,12 @@ def build_select_exists_query(part_table_name, cases, column_types):
     )
 
 
-def build_delete_query(part_table_name, cases, column_types):
-    """Build DELETE SQL from cases."""
+def build_delete_query(part_table_name, predicate):
+    """用已编译的谓词构建删除语句。"""
     sql = f'DELETE FROM {part_table_name} '
-    where = build_and_cases_subquery(cases, column_types)
-    if where.sql:
-        sql += f' where {where.sql}'
-    return SqlQuery(sql + ';', where.params)
+    if predicate.sql:
+        sql += f' where {predicate.sql}'
+    return SqlQuery(sql + ';', predicate.params)
 
 
 def _bucket_require_column(column_types, col):

@@ -451,13 +451,20 @@ class TestCountBudget:
 class TestRowsLimitAndPaging:
     def test_rows_limit_passthrough(self, demo_uri):
         with _client(demo_uri) as client:
-            resp = client.post("/api/table/prices/rows", json={
-                "order_by": "id", "limit": 3,
-            })
-        assert resp.status_code == 200
-        payload = resp.json()
-        assert [r["id"] for r in payload["rows"]] == [1, 2, 3]
-        assert payload["next_cursor"] == [3]
+            url = "/api/table/prices/rows"
+            params = {"order_by": "id", "limit": 3}
+            resp = client.post(url, json=params)
+            assert resp.status_code == 200
+            payload = resp.json()
+            assert [r["id"] for r in payload["rows"]] == [1, 2, 3]
+            cursor = payload["next_cursor"]
+            assert isinstance(cursor, str)
+            for value in (cursor, [3]):
+                after = client.post(url, json={**params, "cursor": value})
+                assert after.status_code == 200
+                assert [r["id"] for r in after.json()["rows"]] == [4, 5, 6]
+            stale = client.post(url, json={**params, "order_by": "id desc", "cursor": cursor})
+            assert stale.status_code == 409
 
     def test_frontend_prev_page_and_seq(self):
         text = (STATIC_DIR / "js" / "tab-data.js").read_text(encoding="utf-8")

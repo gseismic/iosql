@@ -16,6 +16,7 @@ from .partition import (
     Partition as RuntimePartition,
 )
 from .partition.duration import parse_interval_ms
+from .utils.uri import migration_display_uri
 
 
 DEFAULT_LOGICAL_PART = "__all__"
@@ -420,13 +421,15 @@ def _natural_day_bounds(local):
             arrow.get(resolve_imaginary(end.datetime)))
 
 
-def _epoch_ceiling(value, unit):
-    """返回不早于边界的最小整数时间单位，避免负时间戳向零截断。"""
+def _epoch_bound(value, unit, *, lower):
+    """将闭区间对齐到整数时钟，使用精确的 epoch 微秒差。"""
     delta = value.to('UTC').datetime - datetime(1970, 1, 1, tzinfo=timezone.utc)
     microseconds = ((delta.days * 86400 + delta.seconds) * 1_000_000
                     + delta.microseconds)
     divisor = 1000 if unit == 'ms' else 1_000_000
-    return -(-microseconds // divisor)
+    if lower:
+        return -(-microseconds // divisor)
+    return microseconds // divisor
 
 
 @dataclass
@@ -474,8 +477,13 @@ class TimeColumn:
         else:
             local = arrow.get(value).to(self.timezone)
         start, next_day = _natural_day_bounds(local)
-        return (_epoch_ceiling(start, self.unit),
-                _epoch_ceiling(next_day, self.unit) - 1)
+        return (_epoch_bound(start, self.unit, lower=True),
+                _epoch_bound(next_day, self.unit, lower=True) - 1)
+
+    def normalize_bound(self, value: Any, *, lower: bool) -> Any:
+        if self.unit == 'date' or value is None or isinstance(value, (int, float)):
+            return self.normalize_value(value)
+        return _epoch_bound(arrow.get(value), self.unit, lower=lower)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1478,16 +1486,16 @@ class CleanupResult:
 
 @dataclass
 class RepartitionResult:
-    source_uri: str
-    target_uri: str
+    source_uri: str = field(repr=False)
+    target_uri: str = field(repr=False)
     table: str
     rows_copied: int = 0
     partitions_created: List[Any] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "source_uri": self.source_uri,
-            "target_uri": self.target_uri,
+            "source_uri": migration_display_uri(self.source_uri),
+            "target_uri": migration_display_uri(self.target_uri),
             "table": self.table,
             "rows_copied": self.rows_copied,
             "partitions_created": list(self.partitions_created),
@@ -1498,8 +1506,8 @@ class RepartitionResult:
 class TableMigrationResult:
     table: str
     target_table: Optional[str] = None
-    source_uri: Optional[str] = None
-    target_uri: Optional[str] = None
+    source_uri: Optional[str] = field(default=None, repr=False)
+    target_uri: Optional[str] = field(default=None, repr=False)
     rows_copied: int = 0
     batches: int = 0
     source_rows: Optional[int] = None
@@ -1518,8 +1526,8 @@ class TableMigrationResult:
         return {
             "table": self.table,
             "target_table": self.target_table or self.table,
-            "source_uri": self.source_uri,
-            "target_uri": self.target_uri,
+            "source_uri": migration_display_uri(self.source_uri),
+            "target_uri": migration_display_uri(self.target_uri),
             "rows_copied": self.rows_copied,
             "batches": self.batches,
             "source_rows": self.source_rows,
@@ -1538,8 +1546,8 @@ class TableMigrationResult:
 
 @dataclass
 class MigrationResult:
-    source_uri: str
-    target_uri: str
+    source_uri: str = field(repr=False)
+    target_uri: str = field(repr=False)
     tables: List[TableMigrationResult] = field(default_factory=list)
     verify: Optional[str] = None
     dry_run: bool = False
@@ -1581,8 +1589,8 @@ class MigrationResult:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "source_uri": self.source_uri,
-            "target_uri": self.target_uri,
+            "source_uri": migration_display_uri(self.source_uri),
+            "target_uri": migration_display_uri(self.target_uri),
             "rows_copied": self.rows_copied,
             "batches": self.batches,
             "source_rows": self.source_rows,

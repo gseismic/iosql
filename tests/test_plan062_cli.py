@@ -386,7 +386,7 @@ def test_migrate_verify_row_count_on_fresh_target(tmp_path, invoke_separate):
         "2",
     )
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["verified"] is True
     assert _row_count(target) == 4
 

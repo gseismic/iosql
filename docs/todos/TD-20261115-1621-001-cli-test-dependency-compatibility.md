@@ -19,3 +19,11 @@
 完成标准：在明确的基线版本和较新受支持版本上执行对应测试，确认 JSON 仅从标准输出解析、进度在标准错误验证，富文本和普通帮助两个场景均通过；若决定收窄依赖范围，应单独说明兼容性依据。优先级尚未确定，未视为已承诺开发任务。
 
 关联计划：`docs/plans/PLAN-20261115-005-model-unknown-postgresql-correctness.md`。
+
+## 2026-11-29 17:31 修复与验证
+
+执行者为 Codex，环境标明基于 GPT-6，实际模型 ID 未提供。实现处于 WORKTREE，基准提交为 `389420805f606b94435a393d90351fb8d885bea6`。相关路径为 `tests/test_cli.py`、`tests/test_plan062_cli.py`、`tests/test_safe_migration.py` 和 `tests/test_migrate_progress.py`。
+
+状态由待评估更新为已完成。断言按 stdout 和 stderr 分别检查 JSON 与进度。帮助测试按 Typer 版本切换富文本能力，两个帮助模式均运行真实示例。Typer 0.19.2 与 Click 8.3.0 的相关回归通过，同时以 Typer 0.12.5 和 Click 8.1.8 跑完相关组合回归。
+
+关联计划为 [全库 Review 修复](../plans/PLAN-20261129-001-model-unknown-full-review-fixes.md)。

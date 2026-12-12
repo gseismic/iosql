@@ -55,10 +55,21 @@ python -m cli --help  # 源码树内兼容入口，真实实现位于 iosql.cli
 - `migrate --help` 提供可复制的迁移示例。命令将阶段、当前表的文件和行数进度以及耗时写入标准错误，最终 JSON 写入标准输出；单表计数不代表整个库的百分比。SQLite 到 Parquet 的正式迁移按文件统计并复制，在源表计数完成前显示已复制行数而不显示未知总数；预览仍单独统计全表，实际批次数可因分区边界与预览估计不同。
 - `cleanup-obsolete` 默认 dry-run；只有传 `--yes` 才删除文件，删除前默认执行当前可见 segment 深度校验；`--partition` 拼写错误会报错并列出可用分区（compact 同理）。
 - `import` 使用 `table.write()`，目标表必须已有 `TableSpec/TableContract`；JSONL/CSV 按 `--batch-size` 流式读取并支持 UTF-8 BOM，坏 JSONL 行/CSV 字段数不匹配会报行号；中途失败输出 `rows_seen`/`rows_written`/`batches_committed` JSON 汇总，以退出码 1 结束。
-- `query` 适合排查和小规模输出到终端；`export` 使用 `--batch-size` 批处理写文件，支持有序流式导出，排序时受分区数与连接预算约束；`export` 先写临时文件再原子替换输出，失败保留旧文件。JSON 中 bytes 列统一 base64。
+- `query` 适合排查和小规模输出到终端。`export` 使用 `--batch-size` 分批写文件，支持有序流式导出，排序时受分区数与连接预算约束。
 - 复杂 where 优先传 JSON 或 `@file`，例如 `--where '{"field":"symbol","op":"==","value":"AAPL"}'`。
 - 所有命令失败统一输出红色单行错误（不裸 traceback）；退出码：`0` 成功、`1` 业务失败、`2` 校验未通过（validate/index check/doctor）、`130` 用户中断。
 
-`update-metadata` 省略的项保持原值；`--clear-description` / `--clear-column-descs` /
+`index list`、`index check` 和 `doctor` 使用当前已发布的物理文件。历史 segment 可通过 `segments --include-obsolete` 查看。SQLite 整库覆盖重命名后，已打开对象会刷新到新目标，原路径和被替换表的旧引用须重新打开。
+
+迁移 JSON 中的 PostgreSQL URI 是展示地址，连接用户、密码和查询参数都从摘要移除。Python 迁移结果的 `source_uri` 和 `target_uri` 属性仍保留调用中的连接地址。
+
+`update-metadata` 省略的项保持原值。`--clear-description`、`--clear-column-descs` 和
 `--clear-column-ranges` 清空对应项，`--column-desc 'price='` 清除单列解释。
 Python 侧同等用法见 [usage-patterns.md](usage-patterns.md#表说明与字段元数据)。
+
+### 导入与导出格式
+
+- `--output` 指向普通文件。完整写入临时文件后原子发布，查询或写入失败时保留旧文件。
+- JSON 和 JSONL 保留文本空串。BLOB 使用 base64 字符串，空字符串表示零字节，JSON `null` 表示 NULL。
+- CSV 的文本空字段保留为空字符串，数值、布尔和 BLOB 的空字段读为 NULL。`\N` 显式表示 NULL，字面文本 `\N` 导出为 `\\N`。BLOB 输出为 `base64:<内容>`，空 BLOB 写为 `base64:`。同结构表也兼容旧 CSV 的 Python bytes 字面量。
+- 布尔值接受 `1/true/t/yes/y` 和 `0/false/f/no/n`，忽略大小写和标记周围空白。无法识别的值报具体记录位置。

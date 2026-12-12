@@ -511,7 +511,7 @@ def test_cli_migrate_to_postgresql_uri_with_table_mapping(tmp_path, monkeypatch,
     )
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["rows_copied"] == 4
     assert payload["batches"] == 2
     assert payload["tables"][0]["table"] == "ticks"
@@ -544,7 +544,7 @@ def test_cli_migrate_dry_run_and_verify_row_count(tmp_path, monkeypatch, fake_mi
     )
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["dry_run"] is True
     assert payload["rows_copied"] == 0
     assert payload["source_rows"] == 4
@@ -572,7 +572,7 @@ def test_cli_migrate_dry_run_and_verify_row_count(tmp_path, monkeypatch, fake_mi
     )
 
     assert result.exit_code == 0, result.output
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
     assert payload["verified"] is True
     assert payload["source_rows"] == 4
     assert payload["target_rows"] == 4

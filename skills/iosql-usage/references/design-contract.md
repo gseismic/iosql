@@ -75,6 +75,8 @@ DeprecationWarning 永久保留，不要计划移除，也不要在新代码里�
 - 显式 write(mode=...) 优先于表 conflict；strict 在创建任何数据文件前校验整批字段。
   未知投影列抛 BadArgument，物理缺列抛库级异常。统计无法证明与持久类型/比较亲和性一致时
   保守扫描，不能以裁剪改变行集合。segment ignore 批量查重并保持批内首行语义。
+- 条件删除要求每个 OR 分组均含谓词，且完整条件通过校验后才修改数据。目录后端在每个候选物理文件执行一次合并后的谓词。
+- 整数时钟的日期时间查询边界按方向对齐到存储刻度。直接传入的数值保持原值。`query().one()` 接受至多一行结果。
 - Web 普通首页和快速计数不读取全列范围统计；局部主键布局的游标含物理文件身份，完整保留
   跨文件重复行。布局或排序变化使游标显式失效。PG 控制会话有界复用，每次调用仍重新取锁和
   检查 generation；关闭、断连、解锁失败及 fork 均有明确的清理路径。
@@ -113,6 +115,7 @@ DeprecationWarning 永久保留，不要计划移除，也不要在新代码里�
 
 定位是"SQL 完备工具"（第三方库心智）：
 
+- 契约写入要求显式非空主键。需要 SQLite 分配 rowid 时，可通过 mysqlite 执行原生 SQL，使用普通 SQLite 表的 INTEGER PRIMARY KEY 规则。
 - `insert_all(commit=False)` 显式拒绝（延迟提交与连接池归还语义冲突）；`insert()/executemany(commit=False)`
   与 `auto_commit=False` 下的直写同样拒绝，需要事务用 `db.transaction()`。
 - `select(limit=0)` 按 SQL 语义返回 0 行；错误路径统一回滚并转换异常；建表冲突抛类型化 `DuplicateColumn`/`PrimaryKeyNotInColumn`。
@@ -140,7 +143,7 @@ DeprecationWarning 永久保留，不要计划移除，也不要在新代码里�
 
 ## PostgreSQL 14+ 查询与诊断补充（PLAN-078）
 
-- `query/latest/asof` 在数据库内完成筛选和排序；start/end/as_of 均包含边界。latest 按请求 symbol 顺序输出，同时间按剩余主键升序决胜。`latest(symbols=[])` 为空，`query(symbols=[])` 保留既有无筛选行为。
+- `query/latest/asof` 在数据库内完成筛选和排序。start/end/as_of 均包含边界。latest 按请求 symbol 首次命中顺序输出，每组一行，同时间按剩余主键升序决胜。`latest(symbols=[])` 为空，`query(symbols=[])` 保留既有无筛选行为。
 - 查询对象支持 `.to_list()` / `.one()` / `.iter_rows(batch_size=..., timeout_ms=...)` / `.iter_batches(...)` / `.explain(analyze=False, raw_plan=False)`。流式对象提前关闭会释放命名游标，显式写事务不会被读取擅自提交。同一 Table 的连接不应并发消费多个流。
 - PG 的 `explain_select` 追加仅关键字 analyze/raw_plan；默认不执行、隐藏谓词常量，analyze=True 提供实际耗时与 buffer，raw_plan=True 可能含业务常量。QueryPlan 追加 engine/engine_plan/planning_time_ms/execution_time_ms/index_scans；PG 分区列表使用关系名，segment 列表为空。默认 scanned_partitions 为计划关系，ANALYZE 时只记录 Actual Loops>0 的关系。
 - `create_index(column=None, order='asc', exist_ok=True, *, columns=None)` 支持复合 B-tree；与主键等价时复用。`drop_index(column=None, *, columns=None)` 仅删除当前表带 iosql 标记且定义匹配的二级索引；不能按名称误删用户索引或约束索引。
@@ -161,6 +164,7 @@ DeprecationWarning 永久保留，不要计划移除，也不要在新代码里�
 - 本地目标默认在目标文件系统的管理目录转换。SQLite 目标将完整视图放入 `__iosql_generations__/<任务ID>/`，再切换父目录 `.iosql-locks/` 中的控制记录；Parquet 目标在恢复屏障下将表发布到库根目录，已有表保留 SQLite 元数据文件并更新其内容。目标根是挂载点时使用目标内的保留管理目录。PostgreSQL 目标保留本地源使用源库目录、远程源使用系统临时目录的默认规则。`temp_dir` 仍可显式覆盖，但不得位于目标库内。库 URI 不变。
 - PG 使用专用源快照/正式目标事务、暂存 schema 和独立协调连接；全表转换后一次 COMMIT。调用方未提交事务不得被迁移提交或回滚，先结束原事务。提交状态与数据共同提交，回复不确定时按任务锁和持久状态确认。
 - `dry_run=True` 取得源共享锁，只统计源行数/目标契约，不连接或锁定目标，不创建业务临时目录。源需恢复时仅报告，不执行恢复。源协调锁文件可以产生。
+- PostgreSQL 的预览按可用的 libpq 连接参数判断同库。service、多主机和部分默认配置的最终落点需在正式连接中核实。正式的 PostgreSQL 双端迁移会比较实际连接身份，并检查数据连接与持锁会话的落点一致。
 - 发布前失败保留暂存供排查，正式目标不变；已决定提交的本地中断由下次读写恢复，不能绕过屏障。发布确认后立即解锁，清理在锁外；清理失败不撤销提交。主 API 之外的原始文件访问/旧版客户端不参与此协议。
 - 结果保留旧字段，追加 rows_written、published、operation_id、source_spec、target_spec、partitions_created。rows_copied 是成功交给目标写入的源行数，ignore 时可能包含被忽略行；published 才表达正式发布。
 

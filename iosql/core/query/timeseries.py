@@ -88,7 +88,7 @@ class TimeseriesQueryMixin:
                 generated.append({
                     'field': session_column,
                     'op': '=',
-                    'value': sessions[0],
+                    'value': {'type': 'const', 'value': sessions[0]},
                 })
             elif sessions:
                 generated.append({
@@ -116,7 +116,7 @@ class TimeseriesQueryMixin:
 
     def _normalize_query_time_bound(self, time_column, value, *, lower):
         """默认沿用逻辑时钟；物理存储精度不同的后端可分别对齐上下界。"""
-        return time_column.normalize_value(value)
+        return time_column.normalize_bound(value, lower=lower)
 
     def _query_time_column(self, table_spec):
         if not table_spec or not table_spec.time:

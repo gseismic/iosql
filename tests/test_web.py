@@ -610,6 +610,47 @@ class TestKeysetPagination:
         }
 
 
+@pytest.mark.parametrize("engine", ["sqlite", "parquet"])
+def test_binary_values_are_lossless_in_rows_queries_and_exports(tmp_path, engine):
+    uri = f"{engine}://{tmp_path / 'binary'}"
+    rows = [
+        {"id": 1, "payload": b"\xff\x00"},
+        {"id": 2, "payload": b""},
+        {"id": 2**53 + 1, "payload": None},
+    ]
+    with Database(uri) as db:
+        table = db.table("binary", pk=["id"], columns={"id": "integer", "payload": "blob"}, time="id")
+        table.write(rows)
+        key = db.table("binary_key", pk=["payload"], columns={"payload": "blob"})
+        key.write([{"payload": b""}, {"payload": b"\xff"}])
+    expected = [
+        {"id": 1, "payload": {"base64": "/wA="}},
+        {"id": 2, "payload": {"base64": ""}},
+        {"id": str(2**53 + 1), "payload": None},
+    ]
+    with _client(uri) as client:
+        prefix = "/api/table/binary"
+        for endpoint in ("rows", "query"):
+            response = client.post(f"{prefix}/{endpoint}", json={"order_by": "id"})
+            assert response.status_code == 200
+            assert response.json()["rows"] == expected
+        latest = client.post(f"{prefix}/latest", json={"by": ["id"]})
+        assert latest.status_code == 200
+        assert sorted(latest.json()["rows"], key=lambda row: int(row["id"])) == expected
+        exported = client.get(f"{prefix}/export", params={"format": "jsonl", "order_by": "id"})
+        downloaded = [dict(row, id=int(row["id"])) for row in expected]
+        assert [json.loads(line) for line in exported.text.splitlines()] == downloaded
+        exported = client.get(f"{prefix}/export", params={"format": "csv", "order_by": "id"})
+        values = [row["payload"] for row in csv.DictReader(io.StringIO(exported.text))]
+        assert values == ["base64:/wA=", "base64:", ""]
+
+        first = client.post("/api/table/binary_key/rows", json={"limit": 1}).json()
+        assert first["rows"] == [{"payload": {"base64": ""}}]
+        second = client.post("/api/table/binary_key/rows", json={"limit": 1, "cursor": first["next_cursor"]})
+        assert second.status_code == 200
+        assert second.json()["rows"] == [{"payload": {"base64": "/w=="}}]
+
+
 class TestNestedWhere:
     """PLAN-059 · or/and 嵌套 where：修复前端 OR 序列化被 422 拒绝的坏损。"""
 

@@ -412,21 +412,17 @@ class Database(object):
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                sql = ("SELECT name FROM sqlite_master " 
+                sql = ("SELECT name FROM sqlite_master "
                        "WHERE type = 'index' AND tbl_name = ?")
+                if exclude_autoindex:
+                    # 约束自动生成的索引在 sqlite_master 中没有建索引语句。
+                    sql += " AND sql IS NOT NULL"
                 cursor.execute(sql, (table_name,))
                 indices = [row[0] for row in cursor.fetchall()]
                 cursor.close()
-                
-                if exclude_autoindex:
-                    indices = self._exclude_autoindex(indices)
                 return indices
         except sqlite3.Error as e:
             raise DatabaseError(f"Failed to get indices for table {table_name}: {e}") from e
-
-    def _exclude_autoindex(self, indices: List[str]) -> List[str]:
-        """过滤掉自动生成的索引"""
-        return [index for index in indices if 'autoindex' not in index.lower()]
 
     def get_all_indices(self, exclude_autoindex: bool = True) -> List[str]:
         """获取数据库中所有索引"""
@@ -434,12 +430,12 @@ class Database(object):
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute('SELECT name FROM sqlite_master WHERE type="index"')
+                sql = "SELECT name FROM sqlite_master WHERE type = 'index'"
+                if exclude_autoindex:
+                    sql += " AND sql IS NOT NULL"
+                cursor.execute(sql)
                 indices = [row[0] for row in cursor.fetchall()]
                 cursor.close()
-                
-                if exclude_autoindex:
-                    indices = self._exclude_autoindex(indices)
                 return indices
         except sqlite3.Error as e:
             raise DatabaseError(f"Failed to get all indices: {e}") from e

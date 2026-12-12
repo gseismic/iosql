@@ -1,6 +1,6 @@
 import re
 from typing import Dict, Tuple, Optional, Union
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 __all__ = ['parse_db_schema']
 
@@ -51,6 +51,34 @@ def _parse_host_port_db(host_port_db: str) -> Tuple[Optional[str], Optional[int]
     return None, None, None
 
 
+def _parse_postgresql_uri(uri):
+    """优先使用 libpq 的 URI 规则。无驱动时仍可离线解析预览中的显式位置。"""
+    try:
+        from psycopg2 import ProgrammingError
+        from psycopg2.extensions import parse_dsn
+    except ImportError:
+        try:
+            parsed = urlsplit(uri)
+            fields = {'user': parsed.username, 'password': parsed.password,
+                      'host': parsed.hostname, 'port': parsed.port,
+                      'dbname': parsed.path[1:]}
+            options = {name: unquote(str(value)) for name, value in fields.items() if value is not None}
+            options.update(parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True))
+        except ValueError:
+            raise ValueError('postgresql: BadSchemaURI') from None
+    else:
+        try:
+            options = parse_dsn(uri)
+        except ProgrammingError:
+            raise ValueError('postgresql: BadSchemaURI') from None
+    options['db'] = options.get('dbname')
+    port = options.get('port')
+    if isinstance(port, str) and port.isdigit():
+        options['port'] = int(port)
+    options.setdefault('version', '1')
+    return options
+
+
 def parse_db_schema(uri: str) -> Tuple[str, Dict[str, Union[str, int, bool, None]]]:
     """Parse database schema URI into schema type and options.
     
@@ -69,6 +97,10 @@ def parse_db_schema(uri: str) -> Tuple[str, Dict[str, Union[str, int, bool, None
     Raises:
         ValueError: If URI format is invalid
     """
+    uri = uri.strip()
+    if uri.startswith(('postgresql://', 'iosql+postgresql://')):
+        return 'postgresql', _parse_postgresql_uri(uri.removeprefix('iosql+'))
+
     # Parse version parameter
     encoded_local_path = False
     if '?' in uri:
@@ -102,7 +134,7 @@ def parse_db_schema(uri: str) -> Tuple[str, Dict[str, Union[str, int, bool, None
         detail = unquote(detail)
 
     # Parse based on schema type
-    if schema in ('mysql', 'postgresql'):
+    if schema == 'mysql':
         if '@' in detail:
             auth_part, host_part = detail.split('@', 1)
             options['user'], options['password'] = _parse_user_pass(auth_part)

@@ -25,6 +25,17 @@ def normalize_uri(uri):
     return value
 
 
+def migration_display_uri(uri):
+    """迁移报告只展示 PostgreSQL 位置，连接参数与用户信息留在实际连接 URI 中。"""
+    if uri is None or not uri.startswith(('postgresql://', 'iosql+postgresql://')):
+        return uri
+    try:
+        parsed = urlsplit(uri)
+    except ValueError:
+        return 'postgresql://'
+    return 'postgresql://' + parsed.netloc.rsplit('@', 1)[-1] + parsed.path
+
+
 def _local_location(value):
     """返回 (显式引擎或 None, 本地路径或 None)；远程 URI 路径为 None。"""
     if value.startswith('iosql://'):

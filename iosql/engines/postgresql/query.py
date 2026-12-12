@@ -243,11 +243,9 @@ class PostgreSQLQueryMixin(TimeseriesQueryMixin):
         query = f'SELECT {projection} FROM ({inner}) AS q'
         prefix = ''
         if requested and symbol in groups:
-            # VALUES 保留 symbol 的请求顺序及重复值，结果仍在服务端排序。
-            kind = self._pg_column_type(types[symbol])
-            query += ' JOIN (VALUES ' + ', '.join(f'(%s::{kind}, %s)' for _ in requested)
-            query += f') AS requested(value, ordinal) ON q.{_quote(symbol)} = requested.value'
-            params.extend(v for i, value in enumerate(requested) for v in (value, i))
+            relation, symbol_params = self._latest_symbol_relation(requested, types[symbol])
+            query += f' JOIN {relation} ON q.{_quote(symbol)} = requested.value'
+            params.extend(symbol_params)
             prefix = 'requested.ordinal ASC, '
         query += ' ORDER BY ' + prefix + ', '.join(
             'q.' + self._order_by_sql([item], types) for item in latest_order
@@ -276,15 +274,21 @@ class PostgreSQLQueryMixin(TimeseriesQueryMixin):
                 part.strip().strip('"').replace('""', '"') for part in spec.columns.split(',')
             ]
             projection = ', '.join('q.' + _quote(name) for name in names)
-        # VALUES 会把纯字符串参数推断成 text；显式类型让数值 symbol 仍能匹配索引。
-        kind = self._pg_column_type(types[symbol])
-        values = ', '.join(f'(%s::{kind}, %s)' for _ in requested)
-        query = (f'SELECT {projection} FROM (VALUES {values}) AS requested(value, ordinal) '
+        relation, params = self._latest_symbol_relation(requested, types[symbol])
+        query = (f'SELECT {projection} FROM {relation} '
                  f'CROSS JOIN LATERAL (SELECT * FROM {_quote(self.table_name)} '
                  f'WHERE {predicate} ORDER BY {self._order_by_sql(order, types)} LIMIT 1) q '
                  'ORDER BY requested.ordinal')
-        params = [v for i, value in enumerate(requested) for v in (value, i)]
         return query, params + where_params
+
+    def _latest_symbol_relation(self, requested, symbol_type):
+        # 在 PostgreSQL 中先转换到列类型，再按首次请求位置合并等价值。
+        kind = self._pg_column_type(symbol_type)
+        values = ', '.join(f'(%s::{kind}, %s)' for _ in requested)
+        relation = ('(SELECT value, min(ordinal) AS ordinal '
+                    f'FROM (VALUES {values}) AS inputs(value, ordinal) GROUP BY value) AS requested')
+        params = [v for i, value in enumerate(requested) for v in (value, i)]
+        return relation, params
 
     def explain_select(self, fields='*', where=None, order_by=None, limit=None,
                        columns=None, symbols=None, start=None, end=None,

@@ -219,7 +219,9 @@ class Database(object):
             self._tables = {name: table for name, table in self._tables.items()
                             if (root / name).is_dir()}
         for table in previous:
-            if getattr(table, '_iosql_generation', None) == self._iosql_generation:
+            if (getattr(table, '_iosql_generation', None) == self._iosql_generation
+                    and getattr(table, '_iosql_namespace_revision', None)
+                    == self._iosql_namespace_revision):
                 continue
             table._iosql_invalidating = True
             try:
@@ -780,16 +782,18 @@ class Database(object):
 
         with self._tables_lock:
             cached_tables = list(self._tables.values())
-        from .coordination import physical_root
+        from .coordination import invalidate_namespace, lease, physical_root
+        target_uri = _sqlite_uri_from_path(self._uri_schema, target_path)
         if (str(physical_root(self._uri)) != os.path.realpath(source_path)
-                or str(physical_root(_sqlite_uri_from_path(self._uri_schema, target_path)))
-                != os.path.realpath(target_path)):
+                or str(physical_root(target_uri)) != os.path.realpath(target_path)):
             from .migration import rename_published_database
-            return rename_published_database(
-                self, _sqlite_uri_from_path(self._uri_schema, target_path))
+            return rename_published_database(self, target_uri)
         backup_path = None
         if os.path.exists(target_path):
             backup_path = self._rename_backup_path(target_path)
+        # 两个路径都已持有独占租约。先持久化失效版本，避免移动成功后仍可读旧句柄。
+        source_revision = invalidate_namespace(self._uri)
+        invalidate_namespace(target_uri)
         try:
             for table in cached_tables:
                 table.close()
@@ -814,8 +818,10 @@ class Database(object):
                     os.replace(backup_path, target_path)
                 except OSError:
                     pass
+            self._iosql_namespace_revision = source_revision
             for table in cached_tables:
                 try:
+                    table._iosql_namespace_revision = source_revision
                     table._rebind_uri(self._uri)
                 except Exception:
                     pass
@@ -834,12 +840,17 @@ class Database(object):
                     stacklevel=2,
                 )
 
-        self._uri = _sqlite_uri_from_path(self._uri_schema, target_path)
+        self._uri = target_uri
         self._table_cls = Database.get_engine(self._uri)
-        for table in cached_tables:
-            table._rebind_uri(self._uri)
-            if hasattr(table, "_load_partition"):
-                table._partition = table._load_partition()
+        with lease(target_uri) as entry:
+            self._iosql_generation = entry.generation
+            self._iosql_namespace_revision = entry.namespace_revision
+            for table in cached_tables:
+                table._iosql_generation = entry.generation
+                table._iosql_namespace_revision = entry.namespace_revision
+                table._rebind_uri(self._uri)
+                if hasattr(table, "_load_partition"):
+                    table._partition = table._load_partition()
         return self
 
     @staticmethod

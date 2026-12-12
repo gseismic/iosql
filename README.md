@@ -719,9 +719,9 @@ iosql import \
   --mode append
 ```
 
-CSV 导入会按表契约中的 `columns` 对 integer/float/bool 做基础类型转换；JSON 对象或对象数组仍兼容，但超大文件推荐使用 JSONL 或 CSV。
+导入按既有列类型转换数据，文本空串保留为 `""`，无法识别的布尔值会报告记录位置。CSV 用 `\N` 表示 NULL，空字段按列类型解释为文本空串或 NULL。表示字面文本 `\N` 时使用 `\\N`。大文件可使用 JSONL 或 CSV 分批读取。
 
-`iosql export` 先写临时文件、成功后再原子替换 `--output`，查询或写入失败时旧输出保持不变；`iosql import` 支持 UTF-8 BOM，JSONL 坏行与 CSV 字段数不匹配会报具体行号，中途失败会输出含 `rows_seen`/`rows_written`/`batches_committed` 的 JSON 汇总并以退出码 1 结束。JSON 输出中 bytes 列统一为 base64。
+`iosql export` 将完整结果原子发布到 `--output` 指定的普通文件，查询或写入失败时保留旧输出。JSON 和 JSONL 的 BLOB 使用 base64 字符串，CSV 使用 `base64:` 前缀。同结构表可直接导入并恢复原字节。`iosql import` 支持 UTF-8 BOM，中途失败时输出含 `rows_seen`、`rows_written` 和 `batches_committed` 的 JSON 汇总并返回退出码 1。
 
 ### 日历分区
 
@@ -1112,7 +1112,7 @@ Parquet 目标迁移后，表目录仍直接位于数据库根目录，与普通
 | 迁移 | `migrate_to`，目标可为三种后端 | 同 SQLite | `migrate_to`；源表需绑定契约 |
 | CLI / Web | 支持 | 常用 CLI、迁移和 Web 浏览/图表；部分 SQLite 专用维护命令不支持 | CLI 仅迁移目标，Web 暂不支持 |
 
-PostgreSQL 14+ 可作为在线时序存储。`query/latest/asof` 的筛选、排序、limit 和分组取最新值均由数据库执行。`query().iter_batches()` / `.iter_rows()` 使用命名游标；`select()` / `.to_list()` 会物化完整结果。start/end/as_of 包含边界，latest 保持请求 symbol 顺序；同时间按剩余主键升序决胜。指定 symbol 且有 symbol/time 前缀索引时，单分组 latest 使用 LATERAL LIMIT 1；其他分组使用 DISTINCT ON。单个 Table 使用一条连接，消费期间应先关闭流再执行其他会结束事务的操作。
+PostgreSQL 14+ 可作为在线时序存储。`query/latest/asof` 的筛选、排序、limit 和分组取最新值均由数据库执行。`query().iter_batches()` / `.iter_rows()` 使用命名游标，`select()` / `.to_list()` 会物化完整结果。三种后端的 `query().one()` 在结果为空时返回 `None`，多于一行时抛 `BadArgument`。start/end/as_of 包含边界。用日期时间查询整数时钟时，下界向上对齐，上界向下对齐。latest 按 symbol 首次出现的请求顺序返回，每组只返回一行，同时间按剩余主键升序决胜。指定 symbol 且有 symbol/time 前缀索引时，单分组 latest 使用 LATERAL LIMIT 1，其他分组使用 DISTINCT ON。单个 Table 使用一条连接，消费期间应先关闭流再执行其他会结束事务的操作。
 
 ```python
 bars = db.timeseries('bars', time='ts', pk=['symbol', 'ts'],
@@ -1144,7 +1144,7 @@ bars.create_index(columns=['symbol', 'ts'])  # 等价主键索引会被复用
 
 1. **列集合单调增长**：只允许加列。SQLite 补齐各既有分区文件时采用同一套列约束，旧行缺少该列时按声明的默认值读取，未声明默认值则读为 `NULL`。无法应用到所有旧文件的列定义会在预检时拒绝。
 2. **契约回写**：动态加列成功后同步更新持久化契约的 `columns`，`spec().columns` 恒为当前实际 schema 的上确界——重开数据库（零仪式场景）不会漂移。
-3. **类型固化与冲突**：未声明列首次写入时推断类型并固化进契约；同列后续数据类型不兼容时抛 `BadArgument`（错误信息含列名、已固化类型、本次类型与修复建议）。数值 int↔float 互通；数字写入 text 声明列由 SQLite TEXT affinity 转换放行。
+3. **类型固化与冲突**：未声明列首次写入时推断类型并固化进契约。SQLite 在写入前校验整批已固化列，遇到不兼容值会抛 `BadArgument`。数值 int↔float 互通，写入 text 声明列的数字按 SQLite TEXT affinity 转换。通过契约写入时，每行都要提供非空主键。
 
 ### 导出面分层
 

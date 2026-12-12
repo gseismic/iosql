@@ -12,32 +12,20 @@ Tests cover:
 
 import pytest
 import os
-import shutil
 import sqlite3
+import time
 import arrow
 
 from iosql import Database
 from iosql.partition import DurationPartition, CalendarPartition, Partition
 
 
-TEST_DB_DIR = '/tmp/test_iosql_partition_integration'
-
-
-@pytest.fixture(autouse=True)
-def cleanup():
-    if os.path.exists(TEST_DB_DIR):
-        shutil.rmtree(TEST_DB_DIR)
-    yield
-    if os.path.exists(TEST_DB_DIR):
-        shutil.rmtree(TEST_DB_DIR)
-
-
 class TestPartitionAutoDetection:
     """Test that partitions are auto-detected from metadata."""
 
-    def test_auto_detect_duration_partition(self):
+    def test_auto_detect_duration_partition(self, tmp_path):
         """Create table with DurationPartition, close, reopen - partition auto-loaded."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/kline.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [
@@ -49,7 +37,7 @@ class TestPartitionAutoDetection:
 
         db.close()
 
-        db2 = Database(f'sqlite:///{TEST_DB_DIR}/kline.sqlite3')
+        db2 = Database(f'sqlite://{tmp_path}/kline.sqlite3')
         table = db2['kline']
 
         loaded_partition = table._partition
@@ -61,9 +49,9 @@ class TestPartitionAutoDetection:
         result = table.select_all('*', where=None)
         assert len(result) == 3
 
-    def test_auto_detect_calendar_partition(self):
+    def test_auto_detect_calendar_partition(self, tmp_path):
         """Create table with CalendarPartition, close, reopen - partition auto-loaded."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/events.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/events.sqlite3')
         partition = CalendarPartition(fmt='YYYYMMDD', tz='UTC', ts_col='date')
 
         data = [
@@ -74,7 +62,7 @@ class TestPartitionAutoDetection:
 
         db.close()
 
-        db2 = Database(f'sqlite:///{TEST_DB_DIR}/events.sqlite3')
+        db2 = Database(f'sqlite://{tmp_path}/events.sqlite3')
         table = db2['events']
 
         loaded_partition = table._partition
@@ -87,9 +75,9 @@ class TestPartitionAutoDetection:
 class TestPartitionPruning:
     """Test partition pruning - queries should only hit relevant partitions."""
 
-    def _create_kline_db(self):
+    def _create_kline_db(self, tmp_path):
         """Create a kline database with 3 days of data."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/kline.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/kline.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         base_ts = 1705276800000  # 2024-01-15 00:00:00 UTC
@@ -106,9 +94,9 @@ class TestPartitionPruning:
         db['kline'].insert_all(data, pk=['timestamp', 'symbol'], partition=partition)
         return db, partition
 
-    def test_prune_gt_operator(self):
+    def test_prune_gt_operator(self, tmp_path):
         """Query with timestamp > X excludes partitions where max < X."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         result = db['kline'].select(
             '*',
@@ -119,9 +107,9 @@ class TestPartitionPruning:
         for row in result:
             assert row['timestamp'] > 1705276800000 + 2 * 86400000
 
-    def test_prune_lt_operator(self):
+    def test_prune_lt_operator(self, tmp_path):
         """Query with timestamp < X excludes partitions where min > X."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         result = db['kline'].select(
             '*',
@@ -131,9 +119,9 @@ class TestPartitionPruning:
         for row in result:
             assert row['timestamp'] < 1705276800000 + 86400000
 
-    def test_prune_ge_operator(self):
+    def test_prune_ge_operator(self, tmp_path):
         """Query with timestamp >= X excludes partitions correctly."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         result = db['kline'].select(
             '*',
@@ -143,9 +131,9 @@ class TestPartitionPruning:
         for row in result:
             assert row['timestamp'] >= 1705276800000 + 86400000
 
-    def test_prune_le_operator(self):
+    def test_prune_le_operator(self, tmp_path):
         """Query with timestamp <= X excludes partitions correctly."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         result = db['kline'].select(
             '*',
@@ -155,9 +143,9 @@ class TestPartitionPruning:
         for row in result:
             assert row['timestamp'] <= 1705276800000 + 86400000
 
-    def test_prune_between_and_operator(self):
+    def test_prune_between_and_operator(self, tmp_path):
         """Query with between X and Y excludes irrelevant partitions."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         t1 = 1705276800000 + 86400000  # 2024-01-16 00:00:00
         t2 = 1705276800000 + 2 * 86400000  # 2024-01-17 00:00:00
@@ -170,9 +158,9 @@ class TestPartitionPruning:
         for row in result:
             assert t1 <= row['timestamp'] <= t2
 
-    def test_prune_between_single_partition(self):
+    def test_prune_between_single_partition(self, tmp_path):
         """Query spanning single partition should only hit that partition."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         t1 = 1705276800000 + 3600000  # 2024-01-15 01:00:00
         t2 = 1705276800000 + 2 * 3600000  # 2024-01-15 02:00:00
@@ -185,9 +173,9 @@ class TestPartitionPruning:
         for row in result:
             assert 1705276800000 <= row['timestamp'] <= 1705276800000 + 86400000
 
-    def test_prune_eq_operator(self):
+    def test_prune_eq_operator(self, tmp_path):
         """Query with timestamp = X should find exact match."""
-        db, partition = self._create_kline_db()
+        db, partition = self._create_kline_db(tmp_path)
 
         exact_ts = 1705276800000 + 12 * 3600000  # 2024-01-15 12:00:00
 
@@ -203,9 +191,9 @@ class TestPartitionPruning:
 class TestDataDistribution:
     """Test that data goes to correct partition files."""
 
-    def test_data_goes_to_correct_partition(self):
+    def test_data_goes_to_correct_partition(self, tmp_path):
         """Row with timestamp T goes to partition floor(T/interval)*interval."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         ts1 = 1705276800000  # 2024-01-15 00:00:00 UTC
@@ -222,9 +210,9 @@ class TestDataDistribution:
         parts = db['kline'].table_parts()
         assert sorted(parts) == [1705276800000, 1705363200000]
 
-    def test_multiple_rows_same_partition(self):
+    def test_multiple_rows_same_partition(self, tmp_path):
         """Multiple rows with same day go to same .sqlite3 file."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         ts = 1705276800000  # 2024-01-15 00:00:00 UTC
@@ -238,7 +226,7 @@ class TestDataDistribution:
         parts = db['kline'].table_parts()
         assert len(parts) == 1
 
-        part_file = f'{TEST_DB_DIR}/test.sqlite3/kline/data/{int(parts[0])}.sqlite3'
+        part_file = f'{tmp_path}/test.sqlite3/kline/data/{int(parts[0])}.sqlite3'
         assert os.path.exists(part_file)
 
         conn = sqlite3.connect(part_file)
@@ -249,9 +237,9 @@ class TestDataDistribution:
 
         assert count == 3
 
-    def test_hourly_partition_distribution(self):
+    def test_hourly_partition_distribution(self, tmp_path):
         """Test data distribution with hourly partitions."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1hour', ts_col='timestamp')
 
         base_ts = 1705276800000  # 2024-01-15 00:00:00 UTC
@@ -272,9 +260,9 @@ class TestDataDistribution:
 class TestCalendarPartitionSQLite:
     """Test CalendarPartition with SQLite backend."""
 
-    def test_calendar_partition_insert(self):
+    def test_calendar_partition_insert(self, tmp_path):
         """Insert data with CalendarPartition, verify file naming."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/events.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/events.sqlite3')
         partition = CalendarPartition(fmt='YYYYMMDD', tz='UTC', ts_col='date')
 
         data = [
@@ -290,12 +278,12 @@ class TestCalendarPartitionSQLite:
         assert '20240117' in parts
 
         for part in parts:
-            part_file = f'{TEST_DB_DIR}/events.sqlite3/events/data/{part}.sqlite3'
+            part_file = f'{tmp_path}/events.sqlite3/events/data/{part}.sqlite3'
             assert os.path.exists(part_file), f'Partition file {part_file} should exist'
 
-    def test_calendar_partition_query(self):
+    def test_calendar_partition_query(self, tmp_path):
         """Query with date strings on CalendarPartition."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/events.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/events.sqlite3')
         partition = CalendarPartition(fmt='YYYYMMDD', tz='UTC', ts_col='date')
 
         data = [
@@ -313,9 +301,9 @@ class TestCalendarPartitionSQLite:
         assert len(result) == 1
         assert result[0]['event'] == 'B'
 
-    def test_calendar_partition_monthly(self):
+    def test_calendar_partition_monthly(self, tmp_path):
         """Test CalendarPartition with monthly intervals."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/monthly.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/monthly.sqlite3')
         partition = CalendarPartition(fmt='YYYYMM', tz='UTC', ts_col='date')
 
         data = [
@@ -334,9 +322,9 @@ class TestCalendarPartitionSQLite:
 class TestPartitionMetadata:
     """Test partition metadata is stored and retrieved correctly."""
 
-    def test_partition_meta_stored_correctly(self):
+    def test_partition_meta_stored_correctly(self, tmp_path):
         """Verify meta contains correct partition config."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [{'timestamp': 1705276800000, 'value': 'a'}]
@@ -348,9 +336,9 @@ class TestPartitionMetadata:
         assert meta['partition']['ts_col'] == 'timestamp'
         assert meta['partition']['interval_ms'] == 86400000
 
-    def test_part_column_ranges_stored(self):
+    def test_part_column_ranges_stored(self, tmp_path):
         """Verify table_part_column_range table has correct min/max."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         ts1 = 1705276800000  # 2024-01-15
@@ -374,9 +362,9 @@ class TestPartitionMetadata:
 class TestPartitionChange:
     """Test that changing partition config is rejected."""
 
-    def test_partition_change_rejected(self):
+    def test_partition_change_rejected(self, tmp_path):
         """Insert with partition A then partition B should raise error."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition1 = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [{'timestamp': 1705276800000, 'value': 'a'}]
@@ -391,9 +379,9 @@ class TestPartitionChange:
 class TestEdgeCases:
     """Test edge cases and boundary conditions."""
 
-    def test_timestamp_on_boundary(self):
+    def test_timestamp_on_boundary(self, tmp_path):
         """Timestamp exactly on partition boundary goes to correct partition."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         boundary_ts = 1705276800000  # Exactly 2024-01-15 00:00:00 UTC
@@ -405,9 +393,9 @@ class TestEdgeCases:
         assert len(parts) == 1
         assert parts[0] == boundary_ts
 
-    def test_timestamp_just_before_boundary(self):
+    def test_timestamp_just_before_boundary(self, tmp_path):
         """Timestamp just before boundary stays in previous partition."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         boundary_ts = 1705276800000
@@ -419,9 +407,9 @@ class TestEdgeCases:
         parts = db['data'].table_parts()
         assert parts[0] == boundary_ts - 86400000
 
-    def test_empty_result_set(self):
+    def test_empty_result_set(self, tmp_path):
         """Query that matches no data returns empty list."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [{'timestamp': 1705276800000, 'value': 'a'}]
@@ -434,9 +422,9 @@ class TestEdgeCases:
 
         assert len(result) == 0
 
-    def test_all_partitions_queried_without_where(self):
+    def test_all_partitions_queried_without_where(self, tmp_path):
         """Query without WHERE hits all partitions."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [
@@ -453,33 +441,33 @@ class TestEdgeCases:
 class TestPartitionFileStructure:
     """Test the physical partition file structure."""
 
-    def test_partition_directory_structure(self):
+    def test_partition_directory_structure(self, tmp_path):
         """Verify correct directory structure is created."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [{'timestamp': 1705276800000, 'value': 'a'}]
         db['data'].insert_all(data, partition=partition)
 
         expected_paths = [
-            f'{TEST_DB_DIR}/test.sqlite3',
-            f'{TEST_DB_DIR}/test.sqlite3/data',
-            f'{TEST_DB_DIR}/test.sqlite3/data/data',
-            f'{TEST_DB_DIR}/test.sqlite3/data/data/1705276800000.sqlite3',
+            f'{tmp_path}/test.sqlite3',
+            f'{tmp_path}/test.sqlite3/data',
+            f'{tmp_path}/test.sqlite3/data/data',
+            f'{tmp_path}/test.sqlite3/data/data/1705276800000.sqlite3',
         ]
 
         for path in expected_paths:
             assert os.path.exists(path), f'Path {path} should exist'
 
-    def test_meta_sqlite3_created(self):
+    def test_meta_sqlite3_created(self, tmp_path):
         """Verify meta.sqlite3 files are created."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         data = [{'timestamp': 1705276800000, 'value': 'a'}]
         db['data'].insert_all(data, partition=partition)
 
-        meta_path = f'{TEST_DB_DIR}/test.sqlite3/data/meta.sqlite3'
+        meta_path = f'{tmp_path}/test.sqlite3/data/meta.sqlite3'
         assert os.path.exists(meta_path), f'Meta file {meta_path} should exist'
 
 
@@ -490,9 +478,9 @@ class TestDurationPartitionIntervals:
         '1min', '5min', '15min', '30min', '60min',
         '1hour', '4hour', '1day', '1week'
     ])
-    def test_various_intervals(self, interval):
+    def test_various_intervals(self, tmp_path, interval):
         """Test that various interval aliases work correctly."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms=interval, ts_col='ts')
 
         data = [{'ts': 1705276800000, 'value': 'a'}]
@@ -502,9 +490,9 @@ class TestDurationPartitionIntervals:
         assert len(result) == 1
         assert result[0]['value'] == 'a'
 
-    def test_custom_interval_ms(self):
+    def test_custom_interval_ms(self, tmp_path):
         """Test custom interval in milliseconds."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms=300000, ts_col='ts')  # 5 min
 
         ts = 1705276800000  # 2024-01-15 00:00:00
@@ -524,9 +512,9 @@ class TestDurationPartitionIntervals:
 class TestDelete:
     """Test delete functionality with partitions."""
 
-    def test_delete_with_partition_pruning(self):
+    def test_delete_with_partition_pruning(self, tmp_path):
         """Delete should only hit relevant partitions."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         base_ts = 1705276800000  # 2024-01-15
@@ -547,9 +535,9 @@ class TestDelete:
         for row in remaining:
             assert row['timestamp'] <= base_ts + 86400000
 
-    def test_delete_all_from_partition(self):
+    def test_delete_all_from_partition(self, tmp_path):
         """Delete all rows from a specific partition."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         base_ts = 1705276800000  # 2024-01-15
@@ -565,9 +553,9 @@ class TestDelete:
         assert len(remaining) == 1
         assert remaining[0]['timestamp'] == base_ts + 86400000
 
-    def test_delete_nonexistent(self):
+    def test_delete_nonexistent(self, tmp_path):
         """Delete with no matching rows should not error."""
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
         base_ts = 1705276800000
@@ -584,12 +572,9 @@ class TestDelete:
 class TestTablePartitionSetter:
     """Test that table.partition setter works correctly."""
 
-    def test_partition_setter_and_persistence(self):
+    def test_partition_setter_and_persistence(self, tmp_path):
         """Set partition on table, verify it's persisted and auto-detected."""
-        import shutil
-        shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
-
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
 
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
         db['kline'].partition = partition
@@ -603,18 +588,15 @@ class TestTablePartitionSetter:
 
         db.close()
 
-        db2 = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db2 = Database(f'sqlite://{tmp_path}/test.sqlite3')
         loaded_partition = db2['kline'].partition
         assert loaded_partition is not None
         assert isinstance(loaded_partition, DurationPartition)
         assert loaded_partition.interval_ms == 86400000
 
-    def test_insert_all_without_partition_uses_table_partition(self):
+    def test_insert_all_without_partition_uses_table_partition(self, tmp_path):
         """insert_all without partition param should use table's partition."""
-        import shutil
-        shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
-
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
 
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
         db['kline'].partition = partition
@@ -638,19 +620,15 @@ class TestTablePartitionSetter:
 class TestLargeData:
     """Large scale data tests with 200K rows."""
 
-    def test_large_data_200k_rows_20_batches(self):
+    def test_large_data_200k_rows_20_batches(self, tmp_path):
         """Test inserting 200K rows in 20 batches, then query.
         
         Note: Uses 1day partitions to avoid too many open file handles.
         200K rows with 1min intervals spans ~139 days = ~139 partitions (1day each).
         """
-        import shutil
-        import time
-        shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
-
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
-        db = Database(f'sqlite:///{TEST_DB_DIR}/kline.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/kline.sqlite3')
         db['kline'].partition = partition
 
         base_ts = 1705276800000  # 2024-01-15 00:00:00 UTC
@@ -706,15 +684,11 @@ class TestLargeData:
         db.close()
         print('Test passed!')
 
-    def test_large_data_multiple_partitions_query(self):
+    def test_large_data_multiple_partitions_query(self, tmp_path):
         """Test querying across multiple partitions."""
-        import shutil
-        import time
-        shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
-
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         db['data'].partition = partition
 
         base_ts = 1705276800000  # 2024-01-15
@@ -761,15 +735,11 @@ class TestLargeData:
         db.close()
         print('Test passed!')
 
-    def test_upsert_large_data(self):
+    def test_upsert_large_data(self, tmp_path):
         """Test upsert_all with large data."""
-        import shutil
-        import time
-        shutil.rmtree(TEST_DB_DIR, ignore_errors=True)
-
         partition = DurationPartition(interval_ms='1day', ts_col='timestamp')
 
-        db = Database(f'sqlite:///{TEST_DB_DIR}/test.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/test.sqlite3')
         db['kline'].partition = partition
 
         base_ts = 1705276800000
