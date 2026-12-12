@@ -7,7 +7,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import url2pathname
 
 from ..exception import BadArgument, UnsafeOperation
-from .schema import parse_db_schema
+from .schema import parse_db_schema, split_postgresql_uri
 from .storage_identity import _check_engine, detect_storage_engine
 
 
@@ -27,13 +27,10 @@ def normalize_uri(uri):
 
 def migration_display_uri(uri):
     """迁移报告只展示 PostgreSQL 位置，连接参数与用户信息留在实际连接 URI 中。"""
-    if uri is None or not uri.startswith(('postgresql://', 'iosql+postgresql://')):
+    if uri is None or not uri.strip().startswith(('postgresql://', 'iosql+postgresql://')):
         return uri
-    try:
-        parsed = urlsplit(uri)
-    except ValueError:
-        return 'postgresql://'
-    return 'postgresql://' + parsed.netloc.rsplit('@', 1)[-1] + parsed.path
+    _, location, _ = split_postgresql_uri(uri)
+    return 'postgresql://' + location
 
 
 def _local_location(value):

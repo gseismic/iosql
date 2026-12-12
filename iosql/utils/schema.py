@@ -51,6 +51,18 @@ def _parse_host_port_db(host_port_db: str) -> Tuple[Optional[str], Optional[int]
     return None, None, None
 
 
+def split_postgresql_uri(uri):
+    """按 libpq 的先后顺序分离用户信息、原始位置和查询串，保留百分号编码。"""
+    detail = uri.strip().split('://', 1)[1]
+    # 第一个斜杠前的 @ 结束用户信息，密码中可能有 ? 或 #。
+    auth = ''
+    if '@' in detail.partition('/')[0]:
+        userinfo, _, detail = detail.partition('@')
+        auth = userinfo + '@'
+    location, _, query = detail.partition('?')
+    return auth, location, query
+
+
 def _parse_postgresql_uri(uri):
     """优先使用 libpq 的 URI 规则。无驱动时仍可离线解析预览中的显式位置。"""
     try:
@@ -58,12 +70,15 @@ def _parse_postgresql_uri(uri):
         from psycopg2.extensions import parse_dsn
     except ImportError:
         try:
-            parsed = urlsplit(uri)
-            fields = {'user': parsed.username, 'password': parsed.password,
-                      'host': parsed.hostname, 'port': parsed.port,
-                      'dbname': parsed.path[1:]}
+            auth, location, query = split_postgresql_uri(uri)
+            parsed = urlsplit('postgresql://' + location, allow_fragments=False)
+            fields = {'host': parsed.hostname, 'port': parsed.port, 'dbname': parsed.path[1:]}
+            if auth:
+                fields['user'], sep, password = auth[:-1].partition(':')
+                if sep:
+                    fields['password'] = password
             options = {name: unquote(str(value)) for name, value in fields.items() if value is not None}
-            options.update(parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True))
+            options.update(parse_qsl(query.replace('+', '%2B'), keep_blank_values=True, strict_parsing=True))
         except ValueError:
             raise ValueError('postgresql: BadSchemaURI') from None
     else:

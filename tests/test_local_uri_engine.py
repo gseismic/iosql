@@ -13,6 +13,17 @@ from iosql.cli import app
 from iosql.exception import BadArgument, MigrationError, UnsafeOperation
 
 
+def test_offline_postgresql_options_keep_literal_characters(monkeypatch):
+    import sys
+    from iosql.utils.schema import parse_db_schema
+
+    monkeypatch.setitem(sys.modules, 'psycopg2', None)
+    _, options = parse_db_schema('postgresql://role:fake?#part@host:5432/db?dbname=a+b%23c')
+    assert options['host'] == 'host' and options['port'] == 5432
+    assert options['password'] == 'fake?#part'
+    assert options['db'] == 'a+b#c'
+
+
 def _write(db, name='items', value=1):
     table = db.table(name, pk=['id'], columns={'id': 'integer', 'value': 'float'})
     table.write({'id': value, 'value': float(value)})

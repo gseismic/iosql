@@ -7,7 +7,7 @@ import math
 import shutil
 import uuid
 from contextlib import closing
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import quote, unquote
 
 import psycopg2
 from psycopg2 import sql
@@ -16,6 +16,7 @@ from .coordination_postgresql import database_identity, task_lock
 from .exception import BadArgument, MigrationLockTimeout, MigrationRecoveryRequired, UnsafeOperation
 from .migration import _verify, validate_contract
 from .spec import TableContract
+from .utils.schema import split_postgresql_uri
 
 
 def _connect(uri, timeout):
@@ -112,15 +113,13 @@ def _adapter(uri, connection, schema, name, contract):
 
 
 def _stage_uri(uri, schema):
-    parts = urlsplit(uri)
-    params = list(parse_qsl(parts.query, keep_blank_values=True))
-    options = ' '.join(value for key, value in params if key == 'options')
-    params = [(key, value) for key, value in params if key != 'options']
-    params.append(('options', (options + ' -csearch_path=' + schema).strip()))
-    query = urlencode(params, quote_via=quote)
-    # 空 authority 的 service 或 Unix socket URI 也必须保留 libpq 的 ://。
-    fragment = '#' + parts.fragment if parts.fragment else ''
-    return f'{parts.scheme}://{parts.netloc}{parts.path}?{query}{fragment}'
+    # 只替换生效的 options，其他参数原样保留。libpq 的 + 是字面量。
+    auth, location, query = split_postgresql_uri(uri)
+    options = psycopg2.extensions.parse_dsn(uri).get('options', '')
+    params = [item for item in query.split('&')
+              if item and unquote(item.partition('=')[0]) != 'options']
+    params.append('options=' + quote((options + ' -csearch_path=' + schema).strip(), safe=''))
+    return f'postgresql://{auth}{location}?' + '&'.join(params)
 
 
 class PostgreSQLPublisher:

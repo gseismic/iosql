@@ -16,6 +16,25 @@ from psycopg2 import sql
 from iosql.migration_postgresql import PostgreSQLPublisher, _stage_uri
 
 
+@pytest.mark.parametrize('uri, location', [
+    ('postgresql://role:fake?part@host:5432/db?application_name=x+y', 'host:5432/db'),
+    ('postgresql://role:fake#part@host/db?password=secret%23value', 'host/db'),
+    ('postgresql://role:fake%40part@host/db?dbname=db+name&options=-ca%3D1&options=-cb%3D2', 'host/db'),
+    ('postgresql:///db#name?host=%2Ftmp&password=abc+def', '/db#name'),
+    ('postgresql://?service=test+stage&options=-capplication_name%3Da+b', ''),
+    ('postgresql://host/db?password=secret@value', 'host/db'),
+])
+def test_stage_only_changes_search_path_and_summary_omits_auth(uri, location):
+    from psycopg2.extensions import parse_dsn
+    from iosql.spec import MigrationResult
+
+    expected = parse_dsn(uri)
+    expected['options'] = (expected.get('options', '') + ' -csearch_path=stage').strip()
+    assert parse_dsn(_stage_uri(uri, 'stage')) == expected
+    result = MigrationResult(uri, 'iosql+' + uri).to_dict()
+    assert result['source_uri'] == result['target_uri'] == 'postgresql://' + location
+
+
 @pytest.fixture
 def pg_uri():
     base = os.environ.get('POSTGRES_DSN')

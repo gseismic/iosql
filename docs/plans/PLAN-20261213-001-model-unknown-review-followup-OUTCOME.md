@@ -8,3 +8,7 @@
 2026-12-13 05:03（Asia/Shanghai），WORKTREE 基准同上。修改 `iosql/engines/sqlite/table.py`，新增 `tests/test_review_write_keys.py`。首次 insert_all 和 upsert_all 按声明主键检查，避免空键、替代键破坏表契约。按 sqlite3 的绑定方式识别浮点 NaN 和 NumPy 空值。非键列与 Parquet 浮点主键保留原行为。
 
 新增用例修复前 11 项失败。修复后主键、SQLite 契约及相关回归 97 项通过，1 项跳过，Ruff 和差异检查通过。扩大回归时发现旧测试会递归删除当前目录的 database，执行到 Parquet 阶段主动中断，当时 246 项通过、1 项跳过，未执行危险用例。原目录 6 个文件 SHA-256 核对一致。按计划先隔离用例再执行全量。
+
+## PostgreSQL 迁移地址
+
+2026-12-13 05:04（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `760e7b488275cc24b3451a326bc85169ec57d22c`。`iosql/utils/schema.py`、`iosql/utils/uri.py` 与 `iosql/migration_postgresql.py` 按 libpq 的边界识别用户信息，摘要只保留位置，暂存仅替换有效 options。`tests/test_safe_migration_postgresql.py` 的六个 URI 对照用例修复前五项失败。修复后迁移、凭据、URI 和原回归 116 通过、1 跳过。`tests/test_local_uri_engine.py` 新增的无驱动离线解析用例另行通过。使用独立 PostgreSQL 14.19，Ruff 通过。
