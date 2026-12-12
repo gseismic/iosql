@@ -19,6 +19,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -49,6 +50,7 @@ _ROW_FORMATS = {"json", "jsonl", "csv"}
 _WRITE_MODES = {"append", "ignore", "upsert", "replace"}
 _CSV_NULL = r"\N"
 _CSV_BLOB_PREFIX = "base64:"
+_CSV_LIMIT_LOCK = threading.Lock()
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -479,7 +481,22 @@ def _parse_table_mapping(values: List[str]) -> Optional[Any]:
 
 
 def _read_rows(path: Path, format_: str) -> List[Dict[str, Any]]:
-    return list(_iter_read_rows(path, format_))
+    return [row for _, row in _iter_read_rows(path, _normalize_row_format(format_, path))]
+
+
+def _next_csv_record(reader, file_size):
+    # base64 或多行文本可超过 csv 的默认字段上限。只在解析本条记录时
+    # 调整进程级配置，写入、提前退出或解析失败时均不得遗留新上限。
+    with _CSV_LIMIT_LOCK:
+        previous = csv.field_size_limit()
+        try:
+            if file_size > previous:
+                csv.field_size_limit(min(file_size, 2**31 - 1))
+            return next(reader, None)
+        except csv.Error as exc:
+            _fail(f"CSV 第 {reader.line_num} 行解析失败: {exc}")
+        finally:
+            csv.field_size_limit(previous)
 
 
 def _iter_read_rows(path: Path, fmt: str) -> Iterable[tuple[int, Dict[str, Any]]]:
@@ -516,12 +533,19 @@ def _iter_read_rows(path: Path, fmt: str) -> Iterable[tuple[int, Dict[str, Any]]
         return
 
     with path.open("r", encoding="utf-8-sig", newline="") as file:
-        reader = csv.DictReader(file)
-        for row in reader:
-            # restkey=None 表示该行字段数多于表头；字段值 None 表示少于表头
-            if None in row or any(value is None for value in row.values()):
+        reader = csv.reader(file, strict=True)
+        file_size = os.fstat(file.fileno()).st_size
+        fields = _next_csv_record(reader, file_size)
+        if fields is None:
+            return
+        if len(fields) != len(set(fields)):
+            _fail("CSV 表头有重复字段，无法确定列值")
+        while (row := _next_csv_record(reader, file_size)) is not None:
+            if not row:
+                continue
+            if len(row) != len(fields):
                 _fail(f"行字段与表头不匹配（第 {reader.line_num} 行）")
-            yield reader.line_num, dict(row)
+            yield reader.line_num, dict(zip(fields, row))
 
 
 def _iter_row_batches(
@@ -1764,7 +1788,7 @@ def import_data(
                 rows_written += result.rows_written
     except _CliFailure as exc:
         failure = exc.message
-    except IosqlError as exc:
+    except (IosqlError, sqlite3.Error, OverflowError, UnicodeError) as exc:
         failure = str(exc) or exc.__class__.__name__
     except OSError as exc:
         failure = f"文件系统操作失败: {exc}"

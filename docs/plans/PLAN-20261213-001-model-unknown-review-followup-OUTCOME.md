@@ -20,3 +20,7 @@
 ## 浮点时间窗口
 
 2026-12-13 05:05（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `3a9a52d56dd35f661b41e7743d283353f6720d1e`。`iosql/spec.py`、`iosql/core/query/timeseries.py`、`iosql/engines/postgresql/query.py` 区分浮点与整数时间。前者按精确微秒差换算边界，业务日上界使用次日开区间。`tests/test_full_review_regressions.py` 增加秒、毫秒的三后端等值窗口、asof、流式读取与跨 epoch 自然日用例。时序及 PostgreSQL 日历专项 98 通过，Ruff 通过。
+
+## CLI 导入
+
+2026-12-13 05:09（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `688cd0913a3e88033cdc9cb24eafeb0b3f1f5c4b`。`iosql/cli.py` 在每条 CSV 记录的解析期间按文件大小调整并恢复字段上限，拒绝重复表头和未闭合的引号。统一处理数据编码、整数溢出和 SQLite 错误，修正内部整文件读取函数的返回类型。`tests/test_review_cli_import.py` 覆盖 100000 字节 BLOB、多行文本和失败后的落盘行。修复前新增 6 项失败，修复后 CLI 专项 76 通过，Ruff 通过。计数沿用完整批次语义，不增加跨文件原子提交保证。
