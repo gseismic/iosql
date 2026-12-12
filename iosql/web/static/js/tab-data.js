@@ -225,6 +225,10 @@
   /* ---------------- 表头过滤语法解析（映射到后端 op 白名单） ----------------
    * 返回 {comp} 有效条件 / {skip:true} 空或未写完 / {error:msg} 明确错误 */
   function parseFilterInput(raw, colName, colType) {
+    // 单元格精确过滤使用 = 前缀。保留等号后的全部文本，包括空串和首尾空格。
+    if (typeof raw === 'string' && raw[0] === '=') {
+      return { comp: { field: colName, op: '==', value: raw.slice(1) } };
+    }
     var s = String(raw == null ? '' : raw).trim();
     if (!s) return { skip: true };
 

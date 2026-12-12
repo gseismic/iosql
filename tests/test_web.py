@@ -651,6 +651,25 @@ def test_binary_values_are_lossless_in_rows_queries_and_exports(tmp_path, engine
         assert second.json()["rows"] == [{"payload": {"base64": "/w=="}}]
 
 
+@pytest.mark.parametrize("engine", ["sqlite", "parquet"])
+def test_web_literal_filters_match_the_row_deleted(tmp_path, engine):
+    uri = f"{engine}://{tmp_path / 'literal'}"
+    rows = [{"id": 1, "label": "[[other]]", "other": "different"},
+            {"id": 2, "label": "same", "other": "same"}]
+    with Database(uri) as db:
+        db.table("records", pk="id", columns={"id": "integer", "label": "text", "other": "text"}).write(rows)
+    with _client(uri, "write") as client:
+        base = "/api/table/records/"
+        condition = {"field": "label", "op": "==", "value": "[[other]]"}
+        body = {"where": [condition]}
+        assert client.post(base + "rows", json=body).json()["rows"] == rows[:1]
+        assert client.post(base + "count", json=body).json()["count"] == 1
+        explicit = dict(condition, value={"type": "variable", "value": "other"})
+        assert client.post(base + "rows", json={"where": [explicit]}).json()["rows"] == rows[1:]
+        assert client.post(base + "delete", json=body).json() == {"deleted": 1}
+        assert client.post(base + "rows", json={}).json()["rows"] == rows[1:]
+
+
 class TestNestedWhere:
     """PLAN-059 · or/and 嵌套 where：修复前端 OR 序列化被 422 拒绝的坏损。"""
 
@@ -807,6 +826,22 @@ class TestNestedWhere:
 
             remain = client.post("/api/table/notes/rows", json={"limit": 100})
             assert [r["id"] for r in remain.json()["rows"]] == [1]
+
+    def test_conflicting_filters_never_discard_a_delete_condition(self, copy_db_uri):
+        leaf = {"field": "id", "op": ">=", "value": 0}
+        narrow = {"field": "id", "op": "==", "value": 1}
+        malformed = [
+            {**leaf, "and": [narrow]},
+            {"or": [{"and": [leaf], "op": "==", "value": 1}]},
+            {**leaf, "value": {"type": "typo", "value": 0}},
+            {**leaf, "value": {"value": "[[id]]"}},
+        ]
+        with _client(copy_db_uri, mode="write") as client:
+            for condition in malformed:
+                for action in ("delete", "rows"):
+                    response = client.post("/api/table/notes/" + action, json={"where": [condition]})
+                    assert response.status_code == 422
+            assert client.post("/api/table/notes/count", json={}).json()["count"] == NOTES_TOTAL
 
     def test_export_with_or_group(self, demo_db_path):
         import urllib.parse

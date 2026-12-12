@@ -126,6 +126,27 @@ def test_browse_large_integer_cursors_in_both_directions(page, precision_web_url
     playwright.expect(page.locator(".browse-table tbody tr.clickable td:nth-child(2)").first).to_contain_text("/wA=")
 
 
+def test_filter_by_cell_keeps_literal_empty_and_surrounding_spaces(page, tmp_path):
+    path = tmp_path / "literal"
+    with Database(f"sqlite://{path}") as db:
+        table = db.table("records", pk="id", columns={"id": "integer", "label": "text"})
+        table.write([{"id": i, "label": value} for i, value in enumerate(("", " x ", "[[label]]", "x"))])
+    with _serve_web(path, "readonly") as url:
+        page.goto(url + "/#/table/records/data")
+        rows = page.locator(".browse-table tbody tr.clickable")
+        for index in range(3):
+            if index:
+                page.get_by_role("button", name="清空", exact=True).click()
+            playwright.expect(rows).to_have_count(4)
+            rows.nth(index).locator("td").nth(1).click()
+            page.get_by_role("button", name="以此值过滤").click()
+            playwright.expect(rows).to_have_count(1)
+            playwright.expect(rows.first.locator("td").first).to_have_text(str(index))
+            page.reload()
+            playwright.expect(rows).to_have_count(1)
+            playwright.expect(rows.first.locator("td").first).to_have_text(str(index))
+
+
 def test_data_and_overview_load_expensive_statistics_only_on_demand(page, web_servers):
     requests = []
     page.on("request", lambda request: requests.append(request.url.split("?", 1)[0]))

@@ -250,6 +250,8 @@ def _normalize_group(item: dict[str, Any]) -> dict[str, Any]:
             hint='示例: {"or":[{"field":"symbol","op":"==","value":"AAPL"}, …]}',
         )
     key = "or" if "or" in item else "and"
+    if set(item) != {key}:
+        raise _bad_request("条件分组包含额外字段", hint="每组只允许一个 or 或 and 键")
     children = item[key]
     if not isinstance(children, list) or not children:
         raise _bad_request(
@@ -283,7 +285,9 @@ def normalize_leaf(item: Any) -> dict[str, Any]:
             '示例: {"field":"ts","op":">=","value":1735689600000}；'
             'OR 条件请用 {"or":[条件,…]} 分组',
         )
-    field = str(item["field"]).strip()
+    if set(item) != {"field", "op", "value"} or not isinstance(item["field"], str):
+        raise _bad_request("叶子条件格式错误", hint="仅允许字符串列名 field、运算符 op 和值 value")
+    field = item["field"].strip()
     op = item["op"]
     value = item.get("value")
     if not field:
@@ -312,6 +316,11 @@ def normalize_leaf(item: Any) -> dict[str, Any]:
                 f"{op} 条件的元素必须是标量（int/float/str）",
                 hint='示例: {"field":"symbol","op":"in","value":["AAPL","MSFT"]}',
             )
+    elif isinstance(value, dict):
+        if (set(value) != {"type", "value"} or value["type"] not in ("const", "variable")
+                or not _is_scalar(value["value"])
+                or (value["type"] == "variable" and not isinstance(value["value"], str))):
+            raise _bad_request("条件值对象格式错误", hint="请显式指定 const 常量或 variable 列名")
     return {"field": field, "op": op, "value": value}
 
 
@@ -342,7 +351,12 @@ def _build_case_node(comp: dict[str, Any]) -> Any:
             node = _build_case_node(child)
             expr = node if expr is None else expr * node
         return expr
-    return Case(comp["field"], comp["op"], comp["value"])
+    # 浏览、统计和删除共用同一条件。输入框里的 [[name]] 是原始数据，
+    # 需要列比较时可显式传入 type=variable 的对象。
+    value = comp["value"]
+    if isinstance(value, str):
+        value = {"type": "const", "value": value}
+    return Case(comp["field"], comp["op"], value)
 
 
 def get_table(db: Any, name: str) -> Any:

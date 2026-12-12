@@ -24,3 +24,7 @@
 ## CLI 导入
 
 2026-12-13 05:09（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `688cd0913a3e88033cdc9cb24eafeb0b3f1f5c4b`。`iosql/cli.py` 在每条 CSV 记录的解析期间按文件大小调整并恢复字段上限，拒绝重复表头和未闭合的引号。统一处理数据编码、整数溢出和 SQLite 错误，修正内部整文件读取函数的返回类型。`tests/test_review_cli_import.py` 覆盖 100000 字节 BLOB、多行文本和失败后的落盘行。修复前新增 6 项失败，修复后 CLI 专项 76 通过，Ruff 通过。计数沿用完整批次语义，不增加跨文件原子提交保证。
+
+## Web 筛选与删除
+
+2026-12-13 05:18（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `5c3bcd51b62a61e94c705fe7476c9f0da6bf4ae6`。`iosql/web/app.py` 对 HTTP 字符串绑定字面值，拒绝混合叶子和分组、额外字段与歧义值对象。`iosql/web/static/js/tab-data.js` 保留等号后空串和首尾空格，`skills/iosql-usage/references/ui.md` 记录兼容性与显式列比较写法。修复前临时库删错行，冲突条件也返回 200。`tests/test_web.py` 验证两类目录库、显式列比较、错误请求与剩余行。HTTP 与图表专项 120 项通过。`tests/test_web_browser.py` 新用例改用界面清空同表保留的过滤状态后，Chrome 真实点击与刷新验证通过。JS 语法通过，Ruff 与基准比较未新增问题，浏览器文件保留原有两处按可选依赖条件导入产生的 E402。

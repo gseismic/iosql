@@ -21,6 +21,10 @@ Python 侧入口是 `iosql.web.create_app(source_uri, mode="readonly"|"write")`�
 | Charts | ✅ | ✅ | 可选 X/Y、分组和筛选条件，逐行流式绘制原始点；最多 32 组 |
 | Maintain | 查看开启方式 | ✅ | layout_report → compact → validate → cleanup_obsolete 步骤流；重分区 |
 
+Data 表头用 `=` 前缀精确匹配后面的原文，单独的 `=` 匹配空字符串。Web 的筛选、统计和条件删除都将 `[[name]]` 这样的普通字符串视为字面值。通过 HTTP 比较两列时，将条件的 `value` 设为 `{"type":"variable","value":"name"}`。Python 的 `Case` 仍支持双中括号列引用。
+
+每个条件节点只能是 `field`、`op`、`value` 组成的叶子，或单独的 `and`、`or` 分组。混用两种结构、传入多余键或省略值对象的 `type` 会返回 422，以免条件被静默忽略。
+
 安全模型：
 
 - 只读模式下服务端**不注册任何写路由**（写端点不存在而非被拒绝）。
