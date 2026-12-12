@@ -32,3 +32,7 @@
 ## 时序限制与组合条件
 
 2026-12-13 05:23（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `462a331ca8a32b98d2e4c14d1e0247897b804013`。`iosql/core/query/timeseries.py` 将 CaseExpression 和文本条件统一分组，给每个 OR 分支追加时间、标的与交易时段约束。`tests/test_full_review_regressions.py` 的三后端用例修复前 3 项失败，修复后列表、流式和 latest 结果均符合预期。`tests/test_web.py` 验证 `/query`、`/latest` 的具体时间点。首次专项与全量迁移共享 PostgreSQL 测试库，230 通过、6 项遇到库级锁 DatabaseBusy。单独建库后整组 236 通过，未改断言与锁。Ruff 与差异检查通过。
+
+## PostgreSQL 权限测试的登录身份
+
+2026-12-13 05:43（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `c5531268752ffe4c4fca992d90ba7825a9166475`。`tests/test_partition_integrity_postgresql.py` 的旧表权限用例在启用 SCRAM 的专用实例上因缺少密码失败。改用随机临时密码并从有效连接参数替换管理员身份，保留原角色授权、写入和撤权断言。独立库分区契约和安全迁移专项 61 项通过，查询参数传递管理员凭据的单例另行通过。检查测试结束后残留临时角色为 0，Ruff 和差异检查通过。

@@ -30,3 +30,5 @@
 2026-12-13 05:09（Asia/Shanghai），同一执行者。基于 `688cd0913a3e88033cdc9cb24eafeb0b3f1f5c4b` 加 CLI 导入改动的 WORKTREE，用临时库 HTTP 请求确认两条补充路径。Web 传入普通字符串 `[[other]]` 时，浏览和删除实际命中了与 other 列相等的另一行。单元格精确筛选也会把空文本或首尾空格丢掉。Web 标量按字面值绑定，保留显式列引用和 Python Case 语义，核对浏览、统计、删除与 Chrome 真实点击。多条件编译为 CaseExpression 后，与时序查询的 start 或 latest 的 as_of 同用均返回 422。复用已有文本条件分组逻辑，把生成条件施加到全部分支，验证三后端和 Web。两项独立提交。
 
 2026-12-13 05:15（Asia/Shanghai），同一执行者。Web 删除沿用严格请求体，但 `iosql/web/app.py` 的分组与叶子归一化仍可能丢弃混在同一节点内的另一部分条件。基准 `5c3bcd51b62a61e94c705fe7476c9f0da6bf4ae6` 的 WORKTREE 已有字面值修复和时序组合修复。补查冲突、未知字段与嵌套值，歧义条件在读写入口统一拒绝并验证原行保留。与 Web 精确筛选同一提交。
+
+2026-12-13 05:42（Asia/Shanghai），同一执行者。基准 `c5531268752ffe4c4fca992d90ba7825a9166475`。R22 隔离回归中 `tests/test_partition_integrity_postgresql.py` 用无密码临时角色连接启用 SCRAM 的独立实例，在权限断言前报 no password supplied，单例复现。为该角色生成随机临时密码，按 libpq 解析结果替换实际登录信息，保留库名、端点及隔离 schema，不修改实例认证配置。验证分区权限、角色清理及使用查询参数传递凭据的路径。

@@ -1,6 +1,7 @@
 """真实 PostgreSQL 的分区契约、并发及历史 calendar 布局回归。"""
 
 import os
+import secrets
 import threading
 import uuid
 from contextlib import closing
@@ -376,16 +377,17 @@ def test_pg_uncommitted_first_write_holds_layout_lock_until_rollback(pg_uri):
 
 
 def test_pg_legacy_first_write_requires_owner_but_existing_marker_does_not(pg_uri):
-    from urllib.parse import urlsplit, urlunsplit
+    from urllib.parse import quote, urlencode
 
     role = "iosql_part_user_" + uuid.uuid4().hex[:12]
+    password = secrets.token_hex(24)
     with closing(psycopg2.connect(pg_uri)) as conn:
         conn.autocommit = True
         with conn.cursor() as cursor:
             cursor.execute("SELECT rolsuper FROM pg_roles WHERE rolname=current_user")
             if not cursor.fetchone()[0]:
                 pytest.skip("权限测试需要独立实例的超级用户")
-            cursor.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+            cursor.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD %s").format(sql.Identifier(role)), (password,))
     try:
         with closing(psycopg2.connect(pg_uri)) as conn:
             conn.autocommit = True
@@ -400,8 +402,10 @@ def test_pg_legacy_first_write_requires_owner_but_existing_marker_does_not(pg_ur
                 if cursor.fetchone():
                     cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA __iosql_control TO {}").format(sql.Identifier(role)))
                     cursor.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA __iosql_control TO {}").format(sql.Identifier(role)))
-        parts = urlsplit(pg_uri)
-        role_uri = urlunsplit((parts.scheme, f"{role}@{parts.hostname}:{parts.port}", parts.path, parts.query, parts.fragment))
+        # 也替换查询参数里的管理员凭据，确保实际以受限角色连接。
+        params = psycopg2.extensions.parse_dsn(pg_uri)
+        params.update(user=role, password=password)
+        role_uri = "postgresql://?" + urlencode(params, quote_via=quote)
         args = {"pk": ["ts"], "columns": {"ts": "integer"}, "partition": _duration("1day")}
         with Database(role_uri) as db:
             table = db.table("events", **args)
