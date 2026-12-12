@@ -15,3 +15,9 @@
 本次按需加载移除了默认的行数与 segment 统计请求，不能消除有序首页查询本身的成本。临时绕过：通过表头对时间或分区列筛选，缩小可裁剪的范围；也可按实际查询计划评估索引。不得仅依据当前分区名称假定历史布局正确而提前停止，否则可能漏行；NULL 检测和全局排序语义需保留。
 
 关联计划：`docs/plans/PLAN-20261105-007-model-unknown-web-lazy-loading.md`。
+
+## 2026-12-13 06:17 减少有序首页的重复访问与候选行
+
+Codex（基于 GPT-6，精确模型 ID 未提供），时间均为 Asia/Shanghai。状态保持“未解决”。在 `f8b55af9faf949c5bfbda17e131f08c404432738` 复核此问题。`d7ec6f3d13733de09a5ce1c9e6ae1addfa32fb4d` 实现有界归并并提前结束当前文件中无法入选的有序读取。`63e794f8fd50528fda71f567984e949e4465a2a8` 合并 Web 首页检查与取页的文件租约，降序仍按完整过滤条件检查 NULL。48 个文件各 300 行、取 200 行的 SQLite 分区升序首页，预热后 5 次中位数由 376.919 ms 降至 157.004 ms，独立测得 Python 分配峰值由 6.638 MiB 降至 0.639 MiB。这是临时样本，未测用户大库冷启动。
+
+没有可证明覆盖历史文件和外部变更的持久极值，仍逐个访问候选文件。缺少排序索引时单个文件的 SQL 仍可能扫描大量数据。原按分区列过滤的临时办法有效。详见 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance.md` 和 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md`。

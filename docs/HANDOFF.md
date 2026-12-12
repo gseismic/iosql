@@ -1,4 +1,37 @@
-# 交接：PostgreSQL 修复已提交，下一步检查示例
+# iosql 分区读写性能复查交接
+
+本次更新于 2026-12-13 06:32（Asia/Shanghai）。Codex（基于 GPT-6，精确模型 ID 未提供）。项目为支持 SQLite、Parquet 和 PostgreSQL 的 Python 库。当前分支 `master`，本阶段从 `f8b55af9faf949c5bfbda17e131f08c404432738` 开始，最后一个代码提交为 `3938c36817a3e4885e311c1f4f17ffcdd6b3873b`。交接及验证记录在此基准的 WORKTREE 中另行提交，未推送。
+
+**本阶段已结束。** 用户要求阶段完成后提交，写完交接即停止。没有正在运行的测试、临时数据库或待继续的实现步骤。2026 年 11 月的交接保留在下方供追溯，其中的示例检查安排不代表当前指令。根目录未发现 `GOAL.md`，没有创建或修改该文件。
+
+## 已完成工作
+
+| 提交 | 主要改动与复查位置 |
+| --- | --- |
+| `928afd76716a0966bca7964d8a5673787391cb94` | PostgreSQL 写入保留锁内目录核对，整数分区按完整边界复用解析结果。见 `iosql/engines/postgresql/table.py:1302`。 |
+| `d7ec6f3d13733de09a5ce1c9e6ae1addfa32fb4d` | SQLite、Parquet 有序限量查询按页归并，OR 遇到已登记文件缺少 data 表时报告错误。见 `iosql/engines/sqlite/table.py:4273`、`iosql/engines/sqlite/table.py:4290` 和 `iosql/utils/mysqlite/table.py:390`。 |
+| `63e794f8fd50528fda71f567984e949e4465a2a8` | Web 首页合并文件访问，保留降序 NULL 探测、跨文件并列身份与游标顺序。见 `iosql/web/app.py:533`、`iosql/web/app.py:548` 和 `iosql/web/app.py:803`。 |
+| `1664ae55e286178dabffa705d9e461e0ce0186b1` | PostgreSQL 的 one() 只取最终结果的前两行。见 `iosql/engines/postgresql/query.py:137`。 |
+| `3938c36817a3e4885e311c1f4f17ffcdd6b3873b` | 物理文件枚举复用同次清单与契约，保留废弃段及损坏检查。见 `iosql/engines/sqlite/table.py:3241` 和 `iosql/engines/parquet/table.py:744`。 |
+
+行号均对应最后一个代码提交。详见[本阶段计划](plans/PLAN-20261213-002-model-unknown-partition-performance.md)、[验证结果与性能对照](plans/PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md)和[上阶段八项修复](plans/PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md)。
+
+## 验证结果和剩余限制
+
+- Python 3.11、本机隔离 PostgreSQL 14.19。按测试 ID 合并两批，1892 个非浏览器用例中 1865 个通过、27 个跳过。另有系统 Chrome 150 的 63 项浏览器测试、5 万行分区用例、160 组随机排序对照和 4 客户端翻页验证通过。跳过项涉及废弃接口及当前 macOS 缺少的文件系统能力。临时数据库已停机，临时凭据及基线副本已清理，项目原有数据库 6 个文件哈希未变。
+- 本机样本 500 分区单行写入中位数两轮均值从 24.014 ms 降至 13.216 ms。48 个 SQLite 分区、每页 200 行的 Web 升序首页中位耗时从 376.919 ms 降至 157.004 ms。复测入口为 `benchmarks/benchmark_partition_validation.py` 与 `benchmarks/benchmark_ordered_page.py --web`，前者需要独立测试库的 `POSTGRES_DSN`。
+- [TD-20261105-1817-001](todos/TD-20261105-1817-001-pg-partition-validation-performance.md) 已完成。[KI-20261105-2142-001](known-issues/KI-20261105-2142-001-web-ordered-first-page.md) 仍未解决。无过滤的有序首页仍访问全部候选文件。没有测量用户大库冷启动。若后续继续优化，建议先在授权的代表性副本上区分连接、索引与排序开销。仅凭分区名称推断历史数据范围会漏行。
+
+## 工作区边界
+
+原有 7 份文档修改均保留在未暂存区，包括 `docs/plans/INDEX.md` 中的旧行、`docs/plans/PLAN-20261129-001-model-unknown-full-review-fixes.md` 及其结果、`docs/known-issues/KI-20261122-1526-001-latest-duplicate-symbols.md`、`docs/todos/TD-20261115-1621-001-cli-test-dependency-compatibility.md` 与两类条目的 `archive-2026.md`。本轮只提交本阶段新增的记录。接手时以 `git status --short --branch` 和 `git log -6 --oneline` 核对状态。
+
+---
+
+<details>
+<summary>历史交接记录（2026-11-15，已由上方交接更新）</summary>
+
+## PostgreSQL 修复已提交，下一步检查示例
 
 创建时间：2026-11-15 17:11（Asia/Shanghai）\
 模型：Codex（环境说明基于 GPT-6，未提供可核实的实际模型 ID）\
@@ -91,3 +124,5 @@ POSTGRES_DSN 指定本轮测试库；需要真实运行 PostgreSQL 示例测试�
 用户已明确授权当前修复与交接的 commit，未授权 push。当前任务不继续示例修改；新会话依据用户要求接续示例规范检查。修改示例本身不自动授权新一轮 commit/push，需按新会话已有授权判断，不重复询问已明确获得的授权。
 
 提交来源与修复验证详见计划、OUTCOME 和关联问题记录。本次不执行上下文压缩操作。
+
+</details>

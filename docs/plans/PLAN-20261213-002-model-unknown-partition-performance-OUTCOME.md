@@ -61,3 +61,19 @@
 2026-12-13 06:18（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `1664ae55e286178dabffa705d9e461e0ce0186b1`。修改 `iosql/engines/sqlite/table.py`、`iosql/engines/parquet/table.py`、`tests/test_ordered_page_cost.py`。在一次文件枚举中读取一份含已废弃段的清单，按需解析一次契约，先记录已登记的分区，再正常过滤可见段。检查路径仍先于 Parquet 的损坏文件兼容分支。下一次操作重新读取，未引入常驻缓存。基线的 6 分区回归中 SQLite 解析 6 次契约，Parquet 读取 7 次清单。新测试覆盖只剩废弃段、非法状态与诊断模式。引擎、升级、资源与并发专项共 658 项通过、12 项跳过。Ruff 和差异检查通过。
 
 用 `Partition.range("id", 10)` 与 `Segment.rows(max_rows=5)` 写入 480 行连续 id，48 个逻辑分区、96 个文件，每轮 9 次轻量枚举核对结果和耗时，按新、旧、旧、新交错运行。每次枚举的契约解析均由 48 次降至 1 次。Parquet 清单读取由 49 次降至 1 次，SQLite 保持 1 次。SQLite 两轮中位数为 75.012、87.592 ms，改后为 35.676、45.956 ms。Parquet 为 218.494、251.231 ms，改后为 31.090、55.028 ms。此处只测候选文件枚举，未包含读行。
+
+## 阶段验收与交接
+
+2026-12-13 06:32（Asia/Shanghai），Codex（基于 GPT-6，精确模型 ID 未提供）。代码基准与实测变更见下表。WORKTREE 仅补交 `docs/HANDOFF.md`、本结果、计划索引、KI-20261105-2142-001 及其索引、TD-20261105-1817-001 的提交依据。按用户指令在本阶段结束后停止。
+
+| 已验证变更 | 提交 |
+| --- | --- |
+| PostgreSQL 分区边界解析 | `928afd76716a0966bca7964d8a5673787391cb94` |
+| 有序限量归并与 OR 缺表处理 | `d7ec6f3d13733de09a5ce1c9e6ae1addfa32fb4d` |
+| Web 首页及单文件列校验 | `63e794f8fd50528fda71f567984e949e4465a2a8` |
+| PostgreSQL 单行查询 | `1664ae55e286178dabffa705d9e461e0ce0186b1` |
+| 分段清单枚举 | `3938c36817a3e4885e311c1f4f17ffcdd6b3873b` |
+
+- 目录引擎批次 658 通过、12 跳过。该批启动后完成 PostgreSQL 单行优化，第二批在全部代码改动后以独立测试库覆盖 PostgreSQL、全部共享回归和剩余测试，1247 通过、15 跳过。两批重叠的 40 项均位于 `tests/test_full_review_regressions.py`，第二批全部通过。核对收集到的 1892 个非浏览器测试 ID 无遗漏，去重后 1865 通过、27 跳过。跳过涉及旧接口、旧分区格式、Linux /proc、独立文件系统和 Windows 专用语义。
+- Playwright 通过临时启动器使用系统 Chrome 150，`tests/test_web_browser.py` 63 项通过。单独执行 `tests/01_large_partition.py` 的 5 万行用例通过。另以独立 SQLite 表核对 160 组随机混合方向、排序规则、NULL、OR 与投影，逐行相同。13 个改动的 Python 文件通过 Ruff、Python 3.9 语法解析及 Git 差异检查。原 database 六个文件 SHA-256 不变。
+- 末轮复查了事务与目录校验、分区清单可见性、排序与并列、游标、异常释放及单行查询，未发现本范围仍待修复的逻辑问题。计划追加项均已验证。仍需逐文件访问，保留 [KI-20261105-2142-001](../known-issues/KI-20261105-2142-001-web-ordered-first-page.md)，未对用户大库作冷启动测量。

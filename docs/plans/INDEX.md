@@ -69,3 +69,4 @@
 | 2026-12-13 06:12 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | Web 首页每文件仅申请一次租约，保留 NULL 检查、跨文件重复项与游标顺序 |
 | 2026-12-13 06:15 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | PostgreSQL one 只取最终两行，保留原用户限制、分组和排序 |
 | 2026-12-13 06:18 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | 单次物理文件枚举只读一次清单，避免 Parquet 逐分区扫描与重复契约解析 |
+| 2026-12-13 06:32 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 已完成 | 五项改动分别提交。按 ID 去重后非浏览器 1865 通过、27 跳过，浏览器 63 项和独立大分区测试通过，已交接。 |

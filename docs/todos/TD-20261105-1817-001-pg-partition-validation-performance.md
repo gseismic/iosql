@@ -19,3 +19,7 @@
 Codex（基于 GPT-6，精确模型 ID 未提供），时间均为 Asia/Shanghai。状态由“待评估”变为“已完成”。用户本轮要求继续复查和优化性能。验证版本为 WORKTREE，基准 `f8b55af9faf949c5bfbda17e131f08c404432738`，改动为 `iosql/engines/postgresql/table.py`、`benchmarks/benchmark_partition_validation.py` 和 `tests/test_partition_integrity_postgresql.py`。详见 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance.md` 与 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md`。
 
 在 PostgreSQL 14.19 的 1、100 和 500 个预建日分区上比较单行、每批 64 行及两个独立会话并发单行写。500 分区的单行中位数两轮均值由 24.014 ms 降至 13.216 ms，双会话由 46.288 ms 降至 27.405 ms。仍在同一事务持锁读取完整目录，仅复用内置 BIGINT duration/range 在契约和全部边界一致时的只读解析结果。日历历史修复保持独立，未放宽对权限、DDL、回滚和控制契约的检查。新用例及相邻专项 230 项通过。
+
+## 2026-12-13 06:17 补记实现提交
+
+Codex（基于 GPT-6，精确模型 ID 未提供），时间均为 Asia/Shanghai。状态保持“已完成”。对应实现提交为 `928afd76716a0966bca7964d8a5673787391cb94`。此前记录的锁内校验、同名分区重挂与回滚、双会话验证和性能对照均对应此提交。
