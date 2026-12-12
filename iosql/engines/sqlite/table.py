@@ -2704,13 +2704,17 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
         infos = [self._segment_from_row(row) for row in rows]
         if not include_obsolete:
-            if any(info.state not in ('active', 'sealed', 'obsolete') for info in infos):
-                raise UnsafeOperation('manifest 含非法发布状态，请运行 validate() 检查')
-            infos = [info for info in infos if info.state != 'obsolete']
+            infos = self._visible_segments(infos)
         return sorted(
             infos,
             key=lambda item: (self._part_token(item.logical_part), item.segment_id),
         )
+
+    @staticmethod
+    def _visible_segments(infos):
+        if any(info.state not in ('active', 'sealed', 'obsolete') for info in infos):
+            raise UnsafeOperation('manifest 含非法发布状态，请运行 validate() 检查')
+        return [info for info in infos if info.state != 'obsolete']
 
     def _segment_lookup_key(self, info):
         return self._part_token(info.part_key)
@@ -3197,19 +3201,16 @@ class Table(TimeseriesQueryMixin, BaseTable):
             row_count=0,
         )
 
-    def _legacy_segment_info(self, logical_part, lightweight=False):
+    def _legacy_segment_info(self, logical_part, path, *, lightweight, is_segmented, has_manifest):
         """构建 legacy 分区的 segment 信息。
 
         普通数据访问使用 lightweight，只保留文件寻址字段；完整统计供显式诊断。
         已登记的 legacy 文件缺失时保留引用，由访问前的完整性检查报错。
         """
-        path = self._get_part_dbfile(logical_part)
         exists = os.path.isfile(path)
-        if not exists:
-            spec = self.spec()
-            # segmented 布局只有 manifest 中的段文件，不要求存在同名 legacy 文件。
-            if spec and spec.segment:
-                return None
+        if not exists and is_segmented():
+            # segmented 布局不要求存在同名 legacy 文件。
+            return None
         if lightweight or not exists:
             return SegmentInfo(
                 logical_part=logical_part,
@@ -3240,14 +3241,27 @@ class Table(TimeseriesQueryMixin, BaseTable):
     def _physical_part_refs(self, logical_parts=None, include_obsolete=False,
                             lightweight=False):
         parts = self.table_parts() if logical_parts is None else list(logical_parts)
+        # 保留含废弃段的登记信息，避免 Parquet 逐分区重读整张清单。
+        segments = self._segment_infos(parts, include_obsolete=True)
+        registered = {self._part_token(info.logical_part) for info in segments}
+        if not include_obsolete:
+            segments = self._visible_segments(segments)
+
+        @lru_cache(maxsize=1)
+        def is_segmented():
+            # 仅在本次枚举遇到缺失的同名文件时读取一次契约。
+            spec = self.spec()
+            return bool(spec and spec.segment)
+
         refs = []
         for part in parts:
-            legacy = self._legacy_segment_info(part, lightweight=lightweight)
+            legacy = self._legacy_segment_info(
+                part, self._get_part_dbfile(part), lightweight=lightweight, is_segmented=is_segmented,
+                has_manifest=self._part_token(part) in registered,
+            )
             if legacy is not None:
                 refs.append(legacy)
-        refs.extend(
-            self._segment_infos(parts, include_obsolete=include_obsolete)
-        )
+        refs.extend(segments)
 
         order = {self._part_token(part): index for index, part in enumerate(parts)}
         return sorted(

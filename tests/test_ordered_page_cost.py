@@ -96,3 +96,37 @@ def test_or_does_not_hide_a_broken_registered_table(tmp_path, options):
             conn.execute("DROP TABLE data")
         with pytest.raises(UnsafeOperation, match=Path(victim).name):
             table.select(where=Case("ts", "=", 0) + Case("ts", ">=", 10), **options)
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "parquet"])
+def test_segmented_enumeration_reads_one_manifest_and_contract(tmp_path, engine):
+    from unittest.mock import patch
+
+    from iosql.engines.sqlite.table import _TABLE_SEGMENT_TABLE_NAME
+
+    with Database(f"{engine}://{tmp_path / engine}") as db:
+        table = db.table("ticks", pk="id", columns={"id": "integer"},
+                         partition=Partition.range("id", 10), segment=Segment.rows(max_rows=2))
+        table.write([{"id": p * 10 + i} for p in range(6) for i in range(4)])
+        with patch.object(table, "_segment_infos", wraps=table._segment_infos) as scans, \
+                patch.object(table, "spec", wraps=table.spec) as specs:
+            refs = table._physical_part_refs(lightweight=True)
+            assert len(refs) == 12
+            assert scans.call_count == 1
+            assert specs.call_count <= 1
+        # 每次枚举都要读取最新状态。仅有废弃段的分区不能被当作丢失的 legacy 文件。
+        manifest = table.table_meta_db[_TABLE_SEGMENT_TABLE_NAME]
+        key = refs[0].logical_part
+        manifest.execute_params(
+            f"UPDATE {_TABLE_SEGMENT_TABLE_NAME} SET state = ? WHERE logical_part = ?",
+            ["obsolete", key], commit=True,
+        )
+        assert table._physical_part_refs([key], lightweight=True) == []
+        assert len(table._physical_part_refs([key], include_obsolete=True, lightweight=True)) == 2
+        manifest.execute_params(
+            f"UPDATE {_TABLE_SEGMENT_TABLE_NAME} SET state = ? WHERE logical_part = ?",
+            ["invalid", key], commit=True,
+        )
+        with pytest.raises(UnsafeOperation, match="非法发布状态"):
+            table._physical_part_refs([key], lightweight=True)
+        assert len(table._physical_part_refs([key], include_obsolete=True, lightweight=True)) == 2

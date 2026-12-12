@@ -741,17 +741,18 @@ class Table(DirectoryTable):
         for candidate in self._segment_cleanup_files(SegmentInfo(path=path, logical_part=None, segment_id=-1, part_key=None)):
             os.remove(candidate)
 
-    def _legacy_segment_info(self, logical_part, lightweight=False):
-        path = self._get_part_dbfile(logical_part)
+    def _legacy_segment_info(self, logical_part, path, *, lightweight, is_segmented, has_manifest):
         try:
-            info = super()._legacy_segment_info(logical_part, lightweight=lightweight)
+            info = super()._legacy_segment_info(
+                logical_part, path, lightweight=lightweight, is_segmented=is_segmented,
+                has_manifest=has_manifest,
+            )
             if info is not None:
                 return info
         except (UnsafeOperation, _duckdb().Error):
             # 损坏文件仍保留为候选引用，查询抛错，validate 可以报告损坏。
             pass
-        segmented = self._segment_infos([logical_part], include_obsolete=True)
-        if not segmented:
+        if not has_manifest:
             return SegmentInfo(
                 logical_part=logical_part, segment_id=-1, part_key=logical_part,
                 path=path, sealed=True, state='sealed',
