@@ -53,3 +53,5 @@
 | 2026-11-22 15:52 | [SQLite 升级与目录后端十九项审查修复](PLAN-20261122-001-model-unknown-sqlite-upgrade-review.md) / [结果](PLAN-20261122-001-model-unknown-sqlite-upgrade-review-OUTCOME.md) | 已完成（WORKTREE） | 19 项修复并复审。最终专项 311 通过、DuckDB 最低版 116 通过。全量及其单连接复测结果见详情。 |
 | 2026-11-29 16:52 | [全库 Review 修复](PLAN-20261129-001-model-unknown-full-review-fixes.md) | 实施中 | 修复 R01–R22，以及影响验收的 latest 和 CLI 测试兼容性回归。 |
 | 2026-11-29 17:43 | [全库 Review 修复](PLAN-20261129-001-model-unknown-full-review-fixes.md) / [结果](PLAN-20261129-001-model-unknown-full-review-fixes-OUTCOME.md) | 已完成（WORKTREE） | 22 项已修复并逐项验证。主回归 1,798 通过、30 跳过，浏览器测试 62 通过。 |
+| 2026-12-13 04:55 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) | 实施中 | 复查 7ca78a0 与关联路径，优先阻止主键被改写。 |
+| 2026-12-13 05:03 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 目录表主键预检专项 97 通过，1 跳过。 |

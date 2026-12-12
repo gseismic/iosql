@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import heapq
 import json
+import math
 import os
 import pathlib
 import pickle
@@ -1276,7 +1277,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 unknown = {field for row in data for field in row if field not in allowed}
                 if unknown:
                     raise SchemaConflict(f'严格 schema 禁止新增列: {sorted(unknown)}')
-            pk = pk if pk is not None else contract.primary_key
+            pk = self._contract_write_key(pk, contract)
             partition = (self._resolve_date_key_partition(partition, contract)
                          if partition is not None else contract.to_partition())
             column_type = dict(contract.columns or {})
@@ -1337,16 +1338,41 @@ class Table(TimeseriesQueryMixin, BaseTable):
             return [None]
         return sorted({partition.get_key(row) for row in rows})
 
+    def _contract_write_key(self, pk, contract):
+        """首次落盘也使用声明的主键，避免物理约束与契约分离。"""
+        expected = contract.primary_key
+        if pk is not None:
+            supplied = [pk] if isinstance(pk, str) else list(pk)
+            # SQLite 旧入口接受同一组列的不同顺序，建表时统一采用契约顺序。
+            if supplied != expected and not (
+                self._storage_engine == 'sqlite' and len(supplied) == len(expected)
+                and set(supplied) == set(expected)
+            ):
+                raise TableSpecConflict(
+                    f'PrimaryKeyCanNotChange: supplied pk={supplied}, table {expected}'
+                )
+        return expected
+
     def _ensure_pk_present(self, rows, pk, *, allow_null=False):
         """契约写入要求提供非空标识，避免 SQLite 自动分配 INTEGER 主键。"""
         if not pk:
             return
         pk_fields = [pk] if isinstance(pk, str) else list(pk)
+        sqlite = self._storage_engine == 'sqlite'
+
+        def is_null(value):
+            if sqlite and type(value) not in (int, str, bytes):
+                # sqlite3 将浮点 NaN 绑定为 NULL，整数主键会因此被自动分配。
+                value = normalize_sqlite_value(value)
+                if isinstance(value, float) and math.isnan(value):
+                    return True
+            return value is None
+
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             missing = [field for field in pk_fields
-                       if field not in row or (not allow_null and row[field] is None)]
+                       if field not in row or (not allow_null and is_null(row[field]))]
             if missing:
                 raise BadArgument(
                     f'row[{index}] 缺少主键字段 {missing} 或主键值为 NULL；'
@@ -4783,10 +4809,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
         if not kv_list:
             return
 
-        self._ensure_pk_present(kv_list, pk)
-
-        pk = [pk] if isinstance(pk, str) else list(pk)
         spec = self.spec()
+        if spec:
+            pk = self._contract_write_key(pk, spec)
+        else:
+            pk = [pk] if isinstance(pk, str) else list(pk)
+        self._ensure_pk_present(kv_list, pk)
         self._ensure_segment_conflict_supported(spec, 'replace')
         runtime_partition = (
             self._resolve_date_key_partition(partition, spec) if partition is not None
