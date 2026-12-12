@@ -386,14 +386,20 @@ class Table:
         with self._get_cursor() as (cursor, conn):
             self._executemany_on_connection(cursor, conn, sql, list_values, commit)
 
-    def fetchall(self, sql: str, params: Optional[List[Any]] = None) -> List[Tuple]:
-        """执行查询并返回所有结果"""
+    @contextmanager
+    def _query_cursor(self, sql, params=None):
+        """在现有连接租约内逐行读取，提前停止或异常时归还游标。"""
         with self._get_cursor() as (cursor, conn):
             try:
                 cursor.execute(sql, normalize_sqlite_parameters(params))
-                return cursor.fetchall()
+                yield cursor
             except sqlite3.Error as e:
                 self._handle_error_on_connection(e, conn)
+
+    def fetchall(self, sql: str, params: Optional[List[Any]] = None) -> List[Tuple]:
+        """执行查询并返回所有结果"""
+        with self._query_cursor(sql, params) as cursor:
+            return cursor.fetchall()
 
     def fetchone(self, sql: str, params: Optional[List[Any]] = None) -> Optional[Tuple]:
         """执行查询并返回单个结果"""

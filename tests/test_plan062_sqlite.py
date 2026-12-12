@@ -638,23 +638,22 @@ def test_order_limit_pushdown_matches_full_sort(tmp_path, order_by, limit):
 def test_order_limit_pushdown_issues_per_segment_limit(tmp_path, monkeypatch):
     db, table = _segmented_rows_table(tmp_path, name="pushdown_sql.iosql")
     captured = []
-    original = table_module.build_select_cases_query
+    original = PhysicalTable._query_cursor
 
-    def spy(*args, **kwargs):
-        query = original(*args, **kwargs)
-        captured.append((query.sql, list(query.params), kwargs))
-        return query
+    def spy(self, sql, params=None):
+        if self._table_name == "data":
+            captured.append((sql, list(params or [])))
+        return original(self, sql, params)
 
-    monkeypatch.setattr(table_module, "build_select_cases_query", spy)
+    monkeypatch.setattr(PhysicalTable, "_query_cursor", spy)
     rows = table.select(
         "*", where=None, order_by="score desc", limit=2, to_dict=True
     )
     assert len(rows) == 2
     assert len(captured) >= 3  # 每个 segment 一条下推 SQL
-    for sql, params, kwargs in captured:
+    for sql, params in captured:
         assert "order by" in sql
         assert sql.rstrip().endswith("limit ?;")
-        assert kwargs["limit"] == 2
         assert params[-1] == 2
     db.close()
 

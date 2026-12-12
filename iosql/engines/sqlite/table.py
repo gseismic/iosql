@@ -14,6 +14,7 @@ import threading
 import time
 import warnings
 from dataclasses import replace
+from operator import itemgetter
 
 # from itertools import chain
 from collections import OrderedDict
@@ -3821,13 +3822,6 @@ class Table(TimeseriesQueryMixin, BaseTable):
         """
         fields = resolve_select_fields(fields, columns, 'select')
         self._reject_unknown_select_kwargs(kwargs, 'select')
-        # step1. 找到各part记录到的字段最大最小数值, 排除不需要查询的part
-        # step2. 查找各个And([case..])的数据
-        #       处理where以后, [And([case..])]之间不应有包含关系，否则可以直接去掉被包含的
-        # step3. 数据分组cluster，组内排序，组间排序
-        #        cluster=None, 返回: [dict..]
-        #        cluster='symbol', 返回: OrderedDict[('symbol1', [dict..]), ..]
-        # 一次性全部读出内存? 多个表，涉及到排序问题
         meta = self.get_table_meta()
         if meta:
             column_types = {
@@ -3856,59 +3850,30 @@ class Table(TimeseriesQueryMixin, BaseTable):
             ):
                 remaining = limit - len(result)
                 query = replace(query, params=list(query.params[:-1]) + [remaining])
-                self._ensure_ref_file_present(ref)
-                with self._part_db(self._get_part_dbfile(ref.part_key), auto_commit=False) as db:
-                    result.extend(db[_PART_DATA_TABLE_NAME].query(query.sql, params=query.params))
+                with self._select_data(ref) as table:
+                    result.extend(table.query(query.sql, params=query.params))
                 if len(result) >= limit:
                     break
             return [dict(row) for row in result] if to_dict else result
 
-        # ORDER BY + LIMIT 下推：每 segment SQL 先取 top-N，再在 Python 归并，
-        # 避免全表物化（UI /rows 大表分页依赖此路径），结果与不下推一致
-        pushdown = bool(order_by) and limit is not None
-        order_by_sql = (
-            self._order_by_sql(order_by, fetch_fields, column_types)
-            if pushdown
-            else None
-        )
-        select_kwargs = (
-            {'order_by_sql': order_by_sql, 'limit': limit}
-            if pushdown
-            else {}
-        )
-
-        full_data = []
-        if not w.or_and_cases:
-            # select all
-            data = self._select_and_cases(
-                fetch_fields, None, column_types, **select_kwargs
+        if order_by and limit is not None:
+            specs = self._parse_order_by(order_by)
+            queries = self._select_queries_for_where(
+                fetch_fields, w, column_types,
+                order_by_sql=self._order_by_sql(order_by, fetch_fields, column_types),
+                limit=limit,
             )
-            # full_data.append(data)
-            if data:
-                full_data.extend(data)
-        elif len(w.or_and_cases) > 1:
-            data = self._select_or_cases(
-                fetch_fields,
-                w.or_and_cases,
-                column_types,
-                **select_kwargs,
-            )
-            if data:
-                full_data.extend(data)
+            sources = list(enumerate(queries))
+            # 改变访问次序仅为尽早取得较好的门槛，不能依据分区名跳过文件。
+            if specs and specs[0][1]:
+                sources.reverse()
+            full_data = [row for _, row in self._ordered_limit_rows(sources, specs, limit)]
         else:
-            for cases in w.or_and_cases:
-                # 一个基本查询单元
-                data = self._select_and_cases(
-                    fetch_fields, cases, column_types, **select_kwargs
-                )
-                # full_data.append((cases, data))
-                # full_data.append(data)
-                if data:
-                    full_data.extend(data)
-        # full_data = list(chain(*full_data))
-        full_data = self._apply_order_by(full_data, order_by)
-        if limit is not None:
-            full_data = full_data[:limit]
+            full_data = []
+            for ref, query in self._select_queries_for_where(fetch_fields, w, column_types):
+                with self._select_data(ref) as table:
+                    full_data.extend(table.query(query.sql, params=query.params))
+            full_data = self._apply_order_by(full_data, order_by)
         if project_fields is not None:
             full_data = self._project_fields(
                 full_data, project_fields, to_dict=to_dict
@@ -4300,42 +4265,43 @@ class Table(TimeseriesQueryMixin, BaseTable):
             and (candidate_tokens is None or self._part_token(part) in candidate_tokens)
         ]
 
-    def _select_and_cases(self, fields, cases, column_types,
-                          order_by_sql=None, limit=None):
-        """获得And[Case..] 的查询结果
-        And[Case..] 为一个基本查询单元
-        order_by_sql/limit 提供时用于 ORDER BY + LIMIT 下推（每 segment 取 top-N）
-        """
-        # table field必须的，涉及到查询是否需要加 "
-        # 分成独立文件是为了同步数据方便，也导致数据容易被盗
-        need_refs = self._get_select_part_refs(cases)
-        data = []
-        for ref in need_refs:
-            self._ensure_ref_file_present(ref)
-            part_table_name = _PART_DATA_TABLE_NAME
-            query = build_select_cases_query(
-                part_table_name,
-                fields,
-                cases,
-                column_types,
-                order_by_sql=order_by_sql,
-                limit=limit,
-            )
-            part_dbfile = self._get_part_dbfile(ref.part_key)
+    @contextmanager
+    def _select_data(self, ref):
+        self._ensure_ref_file_present(ref)
+        with self._part_db(ref.path, auto_commit=False) as db:
+            try:
+                yield db[_PART_DATA_TABLE_NAME]
+            except NoSuchTable as exc:
+                raise UnsafeOperation(f'已登记的分区文件缺少 data 表: {ref.path}') from exc
 
-            logger.debug(
-                f"{part_dbfile}: {ref.part_key}: "
-                f"SQL: {query.sql}; params={query.params}"
-            )
-            part_table_name = _PART_DATA_TABLE_NAME
-            with self._part_db(part_dbfile, auto_commit=False) as db:
-                part_data = db[part_table_name].query(
-                    query.sql,
-                    params=query.params,
-                )
-            data.extend(part_data)
-
-        return data
+    def _ordered_limit_rows(self, sources, specs, limit):
+        """归并文件内已排序的结果。返回来源序号和行，序号决定跨文件并列顺序。"""
+        if len(sources) == 1:
+            rank, (ref, query) = sources[0]
+            with self._select_data(ref) as data:
+                return [(rank, row) for row in data.query(query.sql, params=query.params)]
+        sort_key = self._row_sort_key(specs)
+        candidates = []
+        cutoff = None
+        for rank, (ref, query) in sources:
+            with self._select_data(ref) as data:
+                stream = (data._query_cursor(query.sql, query.params)
+                          if self._storage_engine == 'sqlite'
+                          else nullcontext(data.query(query.sql, params=query.params)))
+                with stream as rows:
+                    for row in rows:
+                        key = (sort_key(row), rank)
+                        if cutoff is not None and not key < cutoff:
+                            # 后续行只会更靠后。只截断当前游标，仍核对其余文件。
+                            break
+                        candidates.append((key, row))
+                        # 每积累一页新候选再归并，避免大量小文件反复排序同一页。
+                        if len(candidates) == (limit if cutoff is None else 2 * limit):
+                            candidates.sort(key=itemgetter(0))
+                            del candidates[limit:]
+                            cutoff = candidates[-1][0]
+        candidates.sort(key=itemgetter(0))
+        return [(rank, row) for (_, rank), row in candidates[:limit]]
 
     def _iter_select_raw_batches(self, fields, where_obj, column_types,
                                  batch_size, deadline=None, limit=None):
@@ -4363,20 +4329,14 @@ class Table(TimeseriesQueryMixin, BaseTable):
                                   order_by_sql=None, limit=None,
                                   skip_segment_stats=False):
         if not where_obj.or_and_cases:
+            query = build_select_cases_query(
+                _PART_DATA_TABLE_NAME, fields, None, column_types,
+                order_by_sql=order_by_sql, limit=limit,
+            )
             for ref in self._get_select_part_refs(
                 None, skip_segment_stats=skip_segment_stats,
             ):
-                yield (
-                    ref,
-                    build_select_cases_query(
-                        _PART_DATA_TABLE_NAME,
-                        fields,
-                        None,
-                        column_types,
-                        order_by_sql=order_by_sql,
-                        limit=limit,
-                    ),
-                )
+                yield ref, query
             return
 
         if len(where_obj.or_and_cases) > 1:
@@ -4703,40 +4663,6 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 for field, reverse, collation in comparisons
             )
         return key
-
-    def _select_or_cases(self, fields, or_cases, column_types,
-                         order_by_sql=None, limit=None):
-        refs_by_key = OrderedDict()
-        for cases in or_cases:
-            for ref in self._get_select_part_refs(cases):
-                refs_by_key[self._segment_lookup_key(ref)] = ref
-
-        data = []
-        for ref in refs_by_key.values():
-            self._ensure_ref_file_present(ref)
-            query = build_select_or_cases_query(
-                _PART_DATA_TABLE_NAME,
-                fields,
-                or_cases,
-                column_types,
-                order_by_sql=order_by_sql,
-                limit=limit,
-            )
-            part_dbfile = self._get_part_dbfile(ref.part_key)
-            logger.debug(
-                f"{part_dbfile}: {ref.part_key}: "
-                f"SQL: {query.sql}; params={query.params}"
-            )
-            with self._part_db(part_dbfile, auto_commit=False) as db:
-                try:
-                    part_data = db[_PART_DATA_TABLE_NAME].query(
-                        query.sql,
-                        params=query.params,
-                    )
-                except NoSuchTable:
-                    continue
-            data.extend(part_data)
-        return data
 
     def create_index(self, column, order="asc", exist_ok=True):
         order_value = str(order or 'asc').strip().lower()
