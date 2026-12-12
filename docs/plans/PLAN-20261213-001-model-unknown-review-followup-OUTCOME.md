@@ -12,3 +12,7 @@
 ## PostgreSQL 迁移地址
 
 2026-12-13 05:04（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `760e7b488275cc24b3451a326bc85169ec57d22c`。`iosql/utils/schema.py`、`iosql/utils/uri.py` 与 `iosql/migration_postgresql.py` 按 libpq 的边界识别用户信息，摘要只保留位置，暂存仅替换有效 options。`tests/test_safe_migration_postgresql.py` 的六个 URI 对照用例修复前五项失败。修复后迁移、凭据、URI 和原回归 116 通过、1 跳过。`tests/test_local_uri_engine.py` 新增的无驱动离线解析用例另行通过。使用独立 PostgreSQL 14.19，Ruff 通过。
+
+## 测试隔离
+
+2026-12-13 05:05（Asia/Shanghai），同一执行者。WORKTREE，提交前基准为 `ea01326c72c96ff1c151889b872b7932b49c387d`。修改 `tests/engines/sqlite/` 下 6 个调用清理函数的测试文件及 `tests/utils/mysqlite/test_connection_pool.py`、`tests/utils/mysqlite/test_mysqlite.py`。pytest 使用 tmp_path，直接执行脚本时使用独立临时目录，去掉固定路径删除。两个进程从同一个临时工作目录并行运行，各 58 通过、11 个旧分区格式测试按原标记跳过。工作目录哨兵与原 database 的 6 份文件哈希均不变，相关文件 Ruff 通过。

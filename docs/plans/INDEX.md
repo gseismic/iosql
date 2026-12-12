@@ -56,3 +56,4 @@
 | 2026-12-13 04:55 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) | 实施中 | 复查 7ca78a0 与关联路径，优先阻止主键被改写。 |
 | 2026-12-13 05:03 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 目录表主键预检专项 97 通过，1 跳过。 |
 | 2026-12-13 05:04 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 修复迁移摘要残留用户信息及暂存连接参数改写。 |
+| 2026-12-13 05:05 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 移除测试固定路径清理，两个并行进程各 58 通过。 |

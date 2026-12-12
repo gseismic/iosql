@@ -1,5 +1,4 @@
 import gc
-import os
 import sqlite3
 import threading
 import weakref
@@ -13,35 +12,27 @@ from iosql.utils.mysqlite.database import (
 from iosql.utils.mysqlite.exception import NoSuchTable, NoSuchColumn, DuplicateColumn
 
 
-TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-TEST_DB = os.path.join(TEST_DIR, 'test_mysqlite.db')
-
-
-@pytest.fixture(autouse=True)
-def cleanup():
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
-    yield
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
+@pytest.fixture
+def db_path(tmp_path):
+    return str(tmp_path / 'test_mysqlite.db')
 
 
 class TestBasic:
-    def test_insert_with_ensure_table(self):
-        with Database(TEST_DB, auto_commit=True, verbose=0) as db:
+    def test_insert_with_ensure_table(self, db_path):
+        with Database(db_path, auto_commit=True, verbose=0) as db:
             db['data'].insert({'id': 3, 'test': 5}, pk=['id'], ensure_table=True)
 
-    def test_insert_with_ensure_table_and_column(self):
-        with Database(TEST_DB, auto_commit=True, verbose=0) as db:
+    def test_insert_with_ensure_table_and_column(self, db_path):
+        with Database(db_path, auto_commit=True, verbose=0) as db:
             db['data'].insert({'id': 5, 'test': 5, 'name': 'lsl'}, pk=['id'],
                               ensure_table=True, ensure_column=True)
 
-    def test_database_can_be_created_in_worker_thread(self):
+    def test_database_can_be_created_in_worker_thread(self, db_path):
         errors = []
 
         def worker():
             try:
-                Database(TEST_DB, auto_commit=True, verbose=0).close()
+                Database(db_path, auto_commit=True, verbose=0).close()
             except Exception as e:
                 errors.append(e)
 
@@ -51,8 +42,8 @@ class TestBasic:
 
         assert errors == []
 
-    def test_database_close_blocks_later_use(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_database_close_blocks_later_use(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data'].insert({'id': 1}, ensure_table=True)
         db.close()
 
@@ -60,8 +51,8 @@ class TestBasic:
         with pytest.raises(DatabaseConnectionError):
             db['data'].insert({'id': 2})
 
-    def test_database_exposes_pool_status(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0, max_connections=2)
+    def test_database_exposes_pool_status(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0, max_connections=2)
         db['data'].insert({'id': 1}, ensure_table=True)
 
         status = db.get_connection_pool_status()
@@ -70,8 +61,8 @@ class TestBasic:
         assert status['created_connections'] <= 2
         assert db.is_connection_pool_healthy() is True
 
-    def test_single_connection_pool_supports_batch_insert(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0, max_connections=1)
+    def test_single_connection_pool_supports_batch_insert(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0, max_connections=1)
 
         db['data'].insert_all(
             [{'id': i, 'value': str(i)} for i in range(20)],
@@ -96,8 +87,8 @@ class TestBasic:
         assert db_ref() is None
         assert all(item.db_file != db_file for item in _active_databases)
 
-    def test_transaction_commit_and_rollback(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_transaction_commit_and_rollback(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         with db.transaction():
             db['items'].insert({'id': 1, 'name': 'commit'}, pk='id', ensure_table=True)
 
@@ -112,8 +103,8 @@ class TestBasic:
             {'id': 1, 'name': 'commit'}
         ]
 
-    def test_commit_requires_transaction_context(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_commit_requires_transaction_context(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         with pytest.raises(DatabaseError):
             db.commit()
 
@@ -129,8 +120,8 @@ class TestBasic:
 
 
 class TestDefault:
-    def test_default_values(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_default_values(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['demo2'].create_table([
             {'name': 'id', 'type': 'text'},
             {'name': 'name', 'type': 'text', 'default': '2'},
@@ -142,8 +133,8 @@ class TestDefault:
         assert defaults['name'] == '2'
         assert defaults['value'] == '666'
 
-    def test_default_value_override(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_default_value_override(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['demo2'].create_table([
             {'name': 'id', 'type': 'text'},
             {'name': 'name', 'type': 'text', 'default': '2'},
@@ -162,13 +153,13 @@ class TestDefault:
 
 
 class TestTable:
-    def test_insert_without_table_raises(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_without_table_raises(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         with pytest.raises(NoSuchTable):
             db['demo2'].insert({'value': '333'}, replace=True)
 
-    def test_create_table_and_insert(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_create_table_and_insert(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['demo2'].create_table([
             {'name': 'id', 'type': 'text'},
             {'name': 'name', 'type': 'text'},
@@ -179,8 +170,8 @@ class TestTable:
         with pytest.raises(NoSuchColumn):
             db['demo2'].insert({'a': 1}, replace=True)
 
-    def test_duplicate_column_raises(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_duplicate_column_raises(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['demo5'].create_table([
             {'name': 'id', 'type': 'text'},
             {'name': 'name', 'type': 'float'}
@@ -192,8 +183,8 @@ class TestTable:
         with pytest.raises(DuplicateColumn):
             db['demo5'].add_column('name3', 'text')
 
-    def test_ensure_table_and_column(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_ensure_table_and_column(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['not_exist'].insert({'id': 1, 'name': 'lsl'}, ensure_table=True)
         db['not_exist'].insert({'id': 1, 'name3': 'lsl'}, ensure_column=True)
         db['not_exist'].insert({'id': 1, 'name5': 'lsl', 'name6': 'lsl'}, ensure_column=True)
@@ -203,14 +194,14 @@ class TestTable:
             ensure_column=True, ensure_table=True
         )
 
-    def test_table_exists(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_table_exists(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['demo'].create_table([{'name': 'id', 'type': 'text'}], pk=['id'])
         assert db['demo'].table_exists() is True
         assert db['not_exist'].table_exists() is False
 
-    def test_reserved_identifiers_and_quoted_values(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_reserved_identifiers_and_quoted_values(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['select'].insert(
             {'from': 1, 'value': 'a"b'},
             pk='from',
@@ -223,8 +214,8 @@ class TestTable:
 
 
 class TestInsert:
-    def test_insert_all(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         data1 = [{'id': i, 'name': str(i*i), 'value': float(i)} for i in range(30)]
         data2 = [{'name': str(i*i*i), 'id': i+100} for i in range(30)]
         data = data1 + data2
@@ -239,20 +230,20 @@ class TestInsert:
         out_data = db['data'].select('*', to_dict=True)
         assert len(out_data) == len(data)
 
-    def test_insert_all_without_table_raises(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_without_table_raises(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         data = [{'id': i, 'name': str(i*i)} for i in range(10)]
         with pytest.raises(NoSuchTable):
             db['data2'].insert_all(data)
 
-    def test_insert_all_with_ensure_table(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_with_ensure_table(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         data = [{'id': i, 'name': str(i*i)} for i in range(10)]
         db['data3'].insert_all(data, ensure_table=True)
         assert db['data3'].table_exists()
 
-    def test_insert_all_does_not_mutate_input_rows(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_does_not_mutate_input_rows(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         data = [{'id': 1}, {'id': 2, 'name': 'Bob'}]
         original = [row.copy() for row in data]
 
@@ -260,8 +251,8 @@ class TestInsert:
 
         assert data == original
 
-    def test_insert_all_type_promotion_uses_float_for_mixed_numbers(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_type_promotion_uses_float_for_mixed_numbers(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data5'].insert_all([
             {'id': 1, 'value': 1},
             {'id': 2, 'value': 1.5},
@@ -269,8 +260,8 @@ class TestInsert:
 
         assert db['data5'].column_info()['column_type']['value'] == 'float'
 
-    def test_insert_all_batches_are_one_atomic_transaction(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_batches_are_one_atomic_transaction(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['atomic'].create_table([
             {'name': 'id', 'type': 'integer'},
             {'name': 'value', 'type': 'text'},
@@ -292,8 +283,8 @@ class TestInsert:
 
 
 class TestDelete:
-    def test_delete_where(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_delete_where(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data'].insert_all([
             {'id': i, 'name': str(i*i), 'x': 3, 'y': 9}
             for i in range(30)], ensure_table=True, ensure_column=True
@@ -303,8 +294,8 @@ class TestDelete:
         remaining = db['data'].select('*', to_dict=True)
         assert all(item['id'] <= 3 for item in remaining)
 
-    def test_delete_all(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_delete_all(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data'].insert_all([
             {'id': i, 'name': str(i*i)}
             for i in range(10)], ensure_table=True
@@ -316,8 +307,8 @@ class TestDelete:
 
 
 class TestIndex:
-    def test_create_and_drop_index(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_create_and_drop_index(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data'].insert_all([
             {'id': i, 'name': str(i*i), 'x': 3, 'y': 9}
             for i in range(30)], ensure_table=True, ensure_column=True
@@ -329,8 +320,8 @@ class TestIndex:
         db['data'].drop_column_index('name')
         assert len(db['data'].get_all_index()) == 0
 
-    def test_drop_table(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_drop_table(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['data'].insert_all([
             {'id': i, 'name': str(i*i)}
             for i in range(10)], ensure_table=True
@@ -344,8 +335,8 @@ class TestIndex:
 
 
 class TestSchemaless:
-    def test_insert_without_creating_table(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_without_creating_table(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['users'].insert({'id': 1, 'name': 'Alice', 'age': 30}, ensure_table=True)
         assert db['users'].table_exists()
 
@@ -353,21 +344,21 @@ class TestSchemaless:
         assert len(result) == 1
         assert result[0]['name'] == 'Alice'
 
-    def test_insert_all_without_creating_table(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_without_creating_table(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         data = [{'id': i, 'name': f'user_{i}'} for i in range(5)]
         db['users'].insert_all(data, ensure_table=True)
 
         assert db['users'].table_exists()
         assert db['users'].count() == 5
 
-    def test_insert_without_creating_table_raises(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_without_creating_table_raises(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         with pytest.raises(NoSuchTable):
             db['users'].insert({'id': 1, 'name': 'Alice'})
 
-    def test_dynamic_columns_with_ensure_column(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_dynamic_columns_with_ensure_column(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['events'].insert({'id': 1, 'type': 'click'}, ensure_table=True)
         db['events'].insert({'id': 2, 'type': 'scroll', 'duration': 1.5}, ensure_column=True)
 
@@ -378,8 +369,8 @@ class TestSchemaless:
         assert len(result) == 2
         assert result[1]['duration'] == 1.5
 
-    def test_insert_with_replace(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_with_replace(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['items'].insert({'id': 1, 'name': 'first'}, pk='id', ensure_table=True)
         db['items'].insert({'id': 1, 'name': 'updated'}, replace=True)
 
@@ -387,8 +378,8 @@ class TestSchemaless:
         assert len(result) == 1
         assert result[0]['name'] == 'updated'
 
-    def test_insert_with_ignore(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_with_ignore(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['items'].insert({'id': 1, 'name': 'first'}, pk='id', ensure_table=True)
         db['items'].insert({'id': 1, 'name': 'ignored'}, ignore=True)
 
@@ -396,8 +387,8 @@ class TestSchemaless:
         assert len(result) == 1
         assert result[0]['name'] == 'first'
 
-    def test_composite_primary_key(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_composite_primary_key(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['order_items'].create_table([
             {'name': 'order_id', 'type': 'INTEGER'},
             {'name': 'product_id', 'type': 'INTEGER'},
@@ -418,8 +409,8 @@ class TestSchemaless:
 
 
 class TestPlan057Fixes:
-    def test_transaction_preserves_rows_across_ensure_column_fallback(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_transaction_preserves_rows_across_ensure_column_fallback(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['events'].insert({'id': 1, 'name': 'seed'}, pk='id', ensure_table=True)
 
         with db.transaction():
@@ -432,8 +423,8 @@ class TestPlan057Fixes:
         rows = db['events'].select_all('*', order_by='id')
         assert [r['id'] for r in rows] == [1, 2, 3]
 
-    def test_execute_error_inside_transaction_does_not_wipe_shared_connection(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_execute_error_inside_transaction_does_not_wipe_shared_connection(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['kv'].insert({'k': 'a'}, pk='k', ensure_table=True)
 
         with pytest.raises(DatabaseError):
@@ -457,15 +448,15 @@ class TestPlan057Fixes:
         with pytest.raises(_sqlite3.OperationalError):
             t._handle_error_on_connection(crafted, fake_conn)
 
-    def test_select_limit_zero_returns_no_rows(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_select_limit_zero_returns_no_rows(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
         db['t'].insert_all([{'i': i} for i in range(5)], pk='i', ensure_table=True)
 
         assert db['t'].select('*', limit=0) == []
         assert len(db['t'].select('*', limit=2)) == 2
 
-    def test_insert_all_rejects_deferred_commit(self):
-        db = Database(TEST_DB, auto_commit=True, verbose=0)
+    def test_insert_all_rejects_deferred_commit(self, db_path):
+        db = Database(db_path, auto_commit=True, verbose=0)
 
         with pytest.raises(ValueError, match='commit'):
             db['t'].insert_all([{'i': 1}], pk='i', ensure_table=True, commit=False)

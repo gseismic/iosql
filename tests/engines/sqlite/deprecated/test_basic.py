@@ -1,4 +1,4 @@
-import shutil
+from tempfile import TemporaryDirectory
 import random
 import time
 import arrow
@@ -6,24 +6,16 @@ import logging
 from iosql import Database
 import sqlite3
 import pytest
-from iosql.utils.mysqlite.exception import NoSuchTable, NoSuchColumn, DuplicateColumn
+from iosql.utils.mysqlite.exception import NoSuchColumn
 
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s: %(message)s')
 #logging.getLogger("iosql").setLevel(logging.WARNING) 
 #logging.getLogger("iosql").setLevel(logging.INFO) 
 
 
-db = None
-def cleanup():
-    logging.info('Test: Clear database ...')
-    shutil.rmtree('./database', ignore_errors=True)
-    # global db
-
-
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_connection():
-    cleanup()
-    db = Database('sqlite://database/finance.sqlite3', verbose=1)
+def test_connection(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/finance.sqlite3', verbose=1)
     data = []
     for i in range(0, 2):
         d = arrow.now().shift(days=-10)
@@ -32,7 +24,7 @@ def test_connection():
         print(dic)
         data.append(dic)
 
-    #with Database('sqlite://database/finance.sqlite3', verbose=1) as _db:
+    #with Database(f'sqlite://{tmp_path}/finance.sqlite3', verbose=1) as _db:
     #    print(_db['lrb'])
     t = db['lrb']
     t.insert_all(data, pk=['id','date'], partition='toYYYYMMDD(date)')
@@ -40,9 +32,8 @@ def test_connection():
 
 
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_create_table():
-    cleanup()
-    with Database('sqlite://database/finance.sqlite3', verbose=3) as db:
+def test_create_table(tmp_path):
+    with Database(f'sqlite://{tmp_path}/finance.sqlite3', verbose=3) as db:
         print('db', db)
         print('db[demo]', db['demo'])
         data = []
@@ -106,9 +97,8 @@ def test_create_table():
 
 
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_insert():
-    cleanup()
-    db = Database('sqlite://database/finance.sqlite3')
+def test_insert(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/finance.sqlite3')
 
     d = arrow.now().shift(days=-800)
     data = []
@@ -174,9 +164,8 @@ def test_insert():
 
 
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_select():
-    cleanup()
-    db = Database('sqlite://database/finance.sqlite3')
+def test_select(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/finance.sqlite3')
     # 2 days
     d = arrow.now().span('day')[0]
     data = []
@@ -207,10 +196,8 @@ def test_select():
 
 
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_select2():
-    # 数据库被删除，需要重新连接，因为保持的变量显示在连接中
-    cleanup()
-    db = Database('sqlite://database/finance.sqlite3')
+def test_select2(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/finance.sqlite3')
 
     data = []
     d = arrow.get('2020-01-01')
@@ -262,12 +249,17 @@ def test_select2():
 
 if __name__ == '__main__':
     if 1:
-        test_connection()
+        with TemporaryDirectory() as folder:
+            test_connection(folder)
     if 0:
-        test_create_table()
+        with TemporaryDirectory() as folder:
+            test_create_table(folder)
     if 0:
-        test_insert()
+        with TemporaryDirectory() as folder:
+            test_insert(folder)
     if 0:
-        test_select()
+        with TemporaryDirectory() as folder:
+            test_select(folder)
     if 0:
-        test_select2()
+        with TemporaryDirectory() as folder:
+            test_select2(folder)

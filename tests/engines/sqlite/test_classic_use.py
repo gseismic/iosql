@@ -1,24 +1,16 @@
-import shutil
+from tempfile import TemporaryDirectory
 import arrow
 import logging
 from iosql import Database
 from iosql.partition.duration import DurationPartition
-from iosql.utils.mysqlite.exception import NoSuchTable, NoSuchColumn, DuplicateColumn
 
 
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s: %(message)s')
 logging.getLogger("iosql").setLevel(logging.DEBUG)
 
 
-db = None
-def cleanup():
-    logging.info('Test: Clear database ...')
-    shutil.rmtree('./database', ignore_errors=True)
-
-
-def test_select():
-    cleanup()
-    db = Database('sqlite://database/finance.sqlite3')
+def test_select(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/finance.sqlite3')
 
     data = []
     d = arrow.get('2020-01-01')
@@ -60,8 +52,10 @@ def test_select():
     print(arrow.get(dict(values[-1])['date']))
 
     db['demo'].create_index('id')
+    db.close()
 
 
 if __name__ == '__main__':
     if 1:
-        test_select()
+        with TemporaryDirectory() as folder:
+            test_select(folder)

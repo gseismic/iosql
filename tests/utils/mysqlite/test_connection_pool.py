@@ -1,4 +1,3 @@
-import os
 import gc
 import threading
 import time
@@ -10,27 +9,22 @@ from iosql.utils.mysqlite.connection_pool import (
 )
 
 
-TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-TEST_DB = os.path.join(TEST_DIR, 'test_pool.sqlite3')
-
-
-@pytest.fixture(autouse=True)
-def cleanup():
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
-    conn = sqlite3.connect(TEST_DB)
-    conn.execute("CREATE TABLE test_table (id INTEGER PRIMARY KEY, value TEXT)")
-    conn.execute("INSERT INTO test_table (value) VALUES ('test_value')")
-    conn.commit()
-    conn.close()
-    yield
-    if os.path.exists(TEST_DB):
-        os.remove(TEST_DB)
+@pytest.fixture
+def pool_path(tmp_path):
+    path = str(tmp_path / 'test_pool.sqlite3')
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE test_table (id INTEGER PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO test_table (value) VALUES ('test_value')")
+        conn.commit()
+    finally:
+        conn.close()
+    return path
 
 
 @pytest.fixture
-def pool():
-    return DatabaseConnectionPool(TEST_DB, max_connections=3)
+def pool(pool_path):
+    return DatabaseConnectionPool(pool_path, max_connections=3)
 
 
 class TestConnectionPool:
@@ -91,8 +85,8 @@ class TestConnectionPool:
             with pool.get_connection():
                 pass
 
-    def test_max_connections_bounds_total_open_connections(self):
-        pool = DatabaseConnectionPool(TEST_DB, max_connections=2)
+    def test_max_connections_bounds_total_open_connections(self, pool_path):
+        pool = DatabaseConnectionPool(pool_path, max_connections=2)
         barrier = threading.Barrier(8)
         connection_ids = []
         errors = []
@@ -119,8 +113,8 @@ class TestConnectionPool:
         assert len(set(connection_ids)) <= 2
         assert pool.get_pool_status()["created_connections"] <= 2
 
-    def test_waiting_checkout_exits_when_pool_is_closed(self):
-        pool = DatabaseConnectionPool(TEST_DB, max_connections=1)
+    def test_waiting_checkout_exits_when_pool_is_closed(self, pool_path):
+        pool = DatabaseConnectionPool(pool_path, max_connections=1)
         errors = []
 
         with pool.get_connection():

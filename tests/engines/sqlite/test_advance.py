@@ -1,4 +1,4 @@
-import shutil
+from tempfile import TemporaryDirectory
 import time
 import arrow
 import logging
@@ -9,15 +9,9 @@ from iosql import Database
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s: %(message)s')
 logging.getLogger("iosql").setLevel(logging.INFO)
 
-def cleanup():
-    logging.info('Test: Clear database ...')
-    shutil.rmtree('./database', ignore_errors=True)
-
-
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_select():
-    cleanup()
-    db = Database('sqlite://./database/demo.sqlite3')
+def test_select(tmp_path):
+    db = Database(f'sqlite://{tmp_path}/demo.sqlite3')
     data = []
     for i in range(0, 10000):
         date = int(arrow.now().shift(seconds=10).timestamp()*1000)
@@ -52,8 +46,7 @@ def test_select():
 
 
 @pytest.mark.skip(reason="Deprecated: old string partition format no longer supported")
-def test_multithread():
-    cleanup()
+def test_multithread(tmp_path):
     # 多线程容易timeout (默认timeout=5)
 
     import threading
@@ -65,7 +58,7 @@ def test_multithread():
         data.append({'id': i, 'date': date, 'iii10': i*i*i})
 
     def thread_insert():
-        db = Database('sqlite://./database/demo.sqlite3')
+        db = Database(f'sqlite://{tmp_path}/demo.sqlite3')
         # print('current', threading.current_thread())
         # print('insert ...')
         t = time.time()
@@ -94,6 +87,8 @@ def test_multithread():
 
 if __name__ == '__main__':
     if 0:
-        test_select()
+        with TemporaryDirectory() as folder:
+            test_select(folder)
     if 1:
-        test_multithread()
+        with TemporaryDirectory() as folder:
+            test_multithread(folder)
