@@ -60,3 +60,4 @@
 | 2026-12-13 05:05 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 三后端浮点时钟保留单位内小数，时序专项 98 通过。 |
 | 2026-12-13 05:09 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | CLI 读回大字段并保留失败摘要，专项 76 通过。 |
 | 2026-12-13 05:18 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 修复 Web 精确筛选和歧义条件导致的误删，HTTP 与图表 120 项通过。 |
+| 2026-12-13 05:23 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 组合条件与时序限制可同时使用，独立数据库专项 236 项通过。 |

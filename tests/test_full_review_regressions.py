@@ -142,6 +142,27 @@ def test_floating_clock_keeps_subunit_bounds_and_day_tail(backend_db, unit, lite
     assert len(list(table.query(date='1970-01-01').iter_rows())) == 3
 
 
+def test_time_and_symbol_bounds_apply_to_all_case_branches(backend_db):
+    db, name = backend_db
+    table = db.table(name, pk=['sym', 'ts'], time='ts', symbol_column='sym',
+                     session_column='session', columns={
+                         'sym': 'text', 'ts': 'integer', 'session': 'text', 'value': 'integer',
+                     })
+    table.write([
+        {'sym': sym, 'ts': ts, 'session': 'night' if ts == 4 else 'day', 'value': ts % 2}
+        for sym in ('A', 'B', 'C') for ts in range(7)
+    ])
+    where = Case('value', '=', 0) + (Case('value', '=', 1) * Case('ts', '>', 1))
+    options = dict(symbols=['B', 'A'], session='day', where=where, columns=['sym', 'ts'])
+    query = table.query(start=1, end=4, order_by='sym, ts', **options)
+    expected = [{'sym': sym, 'ts': ts} for sym in ('A', 'B') for ts in (2, 3)]
+    assert query.to_list() == expected
+    assert list(query.iter_rows()) == expected
+    assert table.latest(as_of=4, **options).to_list() == [
+        {'sym': 'B', 'ts': 3}, {'sym': 'A', 'ts': 3},
+    ]
+
+
 def test_sqlite_rejects_types_after_sample_before_any_write(tmp_path):
     with Database(f'sqlite://{tmp_path / "source"}') as db:
         table = db.table('records', pk=['id'], columns={'id': 'integer', 'value': 'integer'},

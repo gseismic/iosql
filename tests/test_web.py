@@ -790,6 +790,25 @@ class TestNestedWhere:
             assert resp.status_code == 200
             assert len(resp.json()["rows"]) == 2
 
+    def test_query_and_latest_bound_each_or_branch(self, demo_db_path):
+        body = {"where": [{"or": [
+            {"field": "symbol", "op": "==", "value": "AAPL"},
+            {"field": "symbol", "op": "==", "value": "MSFT"},
+        ]}], "columns": ["symbol", "ts"]}
+        expected = [
+            {"symbol": "AAPL", "ts": BASE_TS + 1000},
+            {"symbol": "MSFT", "ts": BASE_TS + 1001},
+        ]
+        with _client(f"sqlite://{demo_db_path}") as client:
+            query = client.post("/api/table/ticks/query", json={
+                **body, "start": BASE_TS + 1000, "end": BASE_TS + 1001, "order_by": "ts",
+            })
+            assert query.status_code == 200
+            assert query.json()["rows"] == expected
+            latest = client.post("/api/table/ticks/latest", json={**body, "as_of": BASE_TS + 1001})
+            assert latest.status_code == 200
+            assert sorted(latest.json()["rows"], key=lambda row: row["ts"]) == expected
+
     def test_invalid_nested_groups_rejected(self, demo_db_path):
         cases = [
             # or 内叶子缺 field

@@ -151,7 +151,8 @@ class TimeseriesQueryMixin:
             return where
         if where is None:
             return generated
-        if isinstance(where, str):
+        if isinstance(where, (str, CaseExpression)):
+            # 对每个 OR 分支都追加时序限制，避免仅最后一组受过滤。
             parsed = self._build_where(where).or_and_cases or []
             if not parsed:
                 return generated
@@ -168,9 +169,4 @@ class TimeseriesQueryMixin:
                         combined.append([item] + generated)
                 return combined
             return list(where) + generated
-        if isinstance(where, CaseExpression):
-            raise BadArgument(
-                'query() cannot combine CaseExpression with symbols/start/end; '
-                'use select() for complex expressions'
-            )
         return [where] + generated
