@@ -522,6 +522,29 @@ def _page_conditions(order_cols, direction, values):
     return expr, prefix
 
 
+def _reject_null_sort(column):
+    raise _bad_request(
+        f"排序列 `{column}` 含 NULL，keyset 分页无法安全遍历",
+        hint="请改用不含 NULL 的列排序（如主键/时间列），"
+             "或先在 where 中对排序列加比较条件（如 >=）过滤 NULL 行",
+    )
+
+
+def _descending_null_check(table, column, where, columns):
+    """降序的 NULL 可能在末页。在每个文件的同一次访问内检查完整过滤条件。"""
+    from ..engines.sqlite.query_util import build_select_or_cases_query
+
+    filtered = build_select_or_cases_query('data', [column], where.or_and_cases, columns)
+    field = table._quote_identifier(column)
+    sql = f'SELECT 1 FROM ({filtered.sql.rstrip(";")}) AS page_rows WHERE page_rows.{field} IS NULL LIMIT 1'
+
+    def check(data):
+        if data.query(sql, params=filtered.params):
+            _reject_null_sort(column)
+
+    return check
+
+
 def physical_page(table, order_cols, direction, user_expr, cursor, limit):
     """局部主键布局把物理文件加入排序身份，合法重复行仍能逐一翻页。"""
     from ..coordination import operation
@@ -537,35 +560,40 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         context = {'table': table.table_name, 'layout': layout, 'order': order_cols, 'direction': direction}
         values, part = _read_page_cursor(cursor, context)
         columns = table.spec().columns
-        candidates = []
-        sort_key = table._row_sort_key(table._parse_order_by(order))
+        specs = table._parse_order_by(order)
         order_sql = table._order_by_sql(order, '*', columns)
+        # 同键时按原游标的文件字符串排序。访问顺序不参与并列裁决。
+        names = sorted((token for token, _ in tokens), reverse=reverse)
+        ranks = {name: rank for rank, name in enumerate(names)}
+        queries = {}
+        sources = []
+        if values is not None:
+            strict, equal = _page_conditions(order_cols, direction, values)
         for ref in refs:
             token = str(ref.part_key)
-            expr = None
-            if values is not None:
-                expr, prefix = _page_conditions(order_cols, direction, values)
-                if (token < part if reverse else token > part):
-                    expr = expr + prefix
-            if user_expr is not None:
-                expr = user_expr if expr is None else user_expr * expr
-            where = table._build_where(expr)
-            query = build_select_or_cases_query(
-                'data', '*', where.or_and_cases, columns,
-                order_by_sql=order_sql, limit=limit + 1,
-            )
-            table._ensure_ref_file_present(ref)
-            with table._part_db(ref.path, auto_commit=False) as db:
-                candidates.extend((dict(row), token) for row in db['data'].query(query.sql, params=query.params))
-        # 先按文件方向稳定排序，再按 SQL 键排序，形成完整的物理身份顺序。
-        candidates.sort(key=lambda item: item[1], reverse=reverse)
-        candidates.sort(key=lambda item: sort_key(item[0]))
-        selected = candidates[:limit]
+            include_equal = values is not None and (token < part if reverse else token > part)
+            if include_equal not in queries:
+                expr = user_expr
+                if values is not None:
+                    after = strict + equal if include_equal else strict
+                    expr = after if expr is None else expr * after
+                where = table._build_where(expr)
+                queries[include_equal] = build_select_or_cases_query(
+                    'data', '*', where.or_and_cases, columns,
+                    order_by_sql=order_sql, limit=limit + 1,
+                )
+            sources.append((ranks[token], (ref, queries[include_equal])))
+        check = None
+        if cursor is None and reverse:
+            check = _descending_null_check(table, order_cols[0], table._build_where(user_expr), columns)
+        candidates = table._ordered_limit_rows(sources, specs, limit + 1, check_part=check)
+        rows = [dict(row) for _, row in candidates[:limit]]
+        if cursor is None and rows and rows[0][order_cols[0]] is None:
+            _reject_null_sort(order_cols[0])
         next_cursor = None
         if len(candidates) > limit:
-            row, token = selected[-1]
-            next_cursor = _page_cursor(context, [row[column] for column in order_cols], token)
-        rows = [row for row, _ in selected]
+            token = names[candidates[limit - 1][0]]
+            next_cursor = _page_cursor(context, [rows[-1][column] for column in order_cols], token)
         return {'columns': list(rows[0]) if rows else list(columns),
                 'rows': [serialize_row(row) for row in rows],
                 'next_cursor': next_cursor,
@@ -812,20 +840,14 @@ def _register_read_routes(app: FastAPI) -> None:
                     name, big_rows, limit,
                 )
 
-        # NULL 排序列探测（U1-1）：keyset 游标无法表达 IS NULL（Case 拒绝
-        # None，SQL 比较对 NULL 恒为 NULL），排序列一旦含 NULL，ASC 的
-        # NULL 段与 DESC 的 NULL 尾段都不可达/半截。首页即 422 明确拒绝，
-        # 保证不出现"看起来翻完了其实漏行"的静默部分分页。
-        if body.cursor is None:
-            probe = table.select(
-                [col], where=user_expr, order_by=col, limit=1, to_dict=True,
-            )
+        # 目录引擎升序固定 NULL 在前，可直接检查结果首行。降序在每个文件内探测。
+        directory = getattr(table, '_storage_engine', None) in ('sqlite', 'parquet')
+        if directory and col not in spec.columns:
+            raise BadArgument(f'Unknown field `{col}`')
+        if body.cursor is None and not directory:
+            probe = table.select([col], where=user_expr, order_by=col, limit=1, to_dict=True)
             if probe and probe[0].get(col) is None:
-                raise _bad_request(
-                    f"排序列 `{col}` 含 NULL，keyset 分页无法安全遍历",
-                    hint="请改用不含 NULL 的列排序（如主键/时间列），"
-                         "或先在 where 中对排序列加比较条件（如 >=）过滤 NULL 行",
-                )
+                _reject_null_sort(col)
 
         where_expr: Any = user_expr
         if spec.segment or (spec.partition and spec.partition.column not in pk_cols):
@@ -837,10 +859,22 @@ def _register_read_routes(app: FastAPI) -> None:
         if values is not None:
             expr, _ = _page_conditions(order_cols, direction, values)
             where_expr = expr if user_expr is None else user_expr * expr
-        rows = table.select(
-            "*", where=where_expr, order_by=applied,
-            limit=limit + 1, to_dict=True,
-        )
+        if directory and body.cursor is None and direction == 'desc':
+            from ..coordination import operation
+            with operation(table):
+                where = table._build_where(where_expr)
+                columns = table._physical_column_types(spec)
+                check = _descending_null_check(table, col, where, columns)
+                rows = [dict(row) for row in table._select_ordered_rows(
+                    '*', where, columns, applied, limit + 1, check_part=check,
+                )]
+        else:
+            rows = table.select(
+                "*", where=where_expr, order_by=applied,
+                limit=limit + 1, to_dict=True,
+            )
+        if body.cursor is None and rows and rows[0].get(col) is None:
+            _reject_null_sort(col)
         next_cursor = None
         if len(rows) > limit:
             rows = rows[:limit]

@@ -3857,17 +3857,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
             return [dict(row) for row in result] if to_dict else result
 
         if order_by and limit is not None:
-            specs = self._parse_order_by(order_by)
-            queries = self._select_queries_for_where(
-                fetch_fields, w, column_types,
-                order_by_sql=self._order_by_sql(order_by, fetch_fields, column_types),
-                limit=limit,
-            )
-            sources = list(enumerate(queries))
-            # 改变访问次序仅为尽早取得较好的门槛，不能依据分区名跳过文件。
-            if specs and specs[0][1]:
-                sources.reverse()
-            full_data = [row for _, row in self._ordered_limit_rows(sources, specs, limit)]
+            full_data = self._select_ordered_rows(fetch_fields, w, column_types, order_by, limit)
         else:
             full_data = []
             for ref, query in self._select_queries_for_where(fetch_fields, w, column_types):
@@ -4274,17 +4264,33 @@ class Table(TimeseriesQueryMixin, BaseTable):
             except NoSuchTable as exc:
                 raise UnsafeOperation(f'已登记的分区文件缺少 data 表: {ref.path}') from exc
 
-    def _ordered_limit_rows(self, sources, specs, limit):
+    def _select_ordered_rows(self, fields, where, columns, order_by, limit, *, check_part=None):
+        specs = self._parse_order_by(order_by)
+        queries = self._select_queries_for_where(
+            fields, where, columns,
+            order_by_sql=self._order_by_sql(order_by, fields, columns), limit=limit,
+        )
+        ranked = self._ordered_limit_rows(list(enumerate(queries)), specs, limit, check_part=check_part)
+        return [row for _, row in ranked]
+
+    def _ordered_limit_rows(self, sources, specs, limit, *, check_part=None):
         """归并文件内已排序的结果。返回来源序号和行，序号决定跨文件并列顺序。"""
-        if len(sources) == 1:
-            rank, (ref, query) = sources[0]
-            with self._select_data(ref) as data:
-                return [(rank, row) for row in data.query(query.sql, params=query.params)]
-        sort_key = self._row_sort_key(specs)
+        sort_key = self._row_sort_key(specs) if len(sources) > 1 else None
         candidates = []
         cutoff = None
-        for rank, (ref, query) in sources:
+        # 改变访问次序仅为尽早取得较好的门槛，不能依据分区名跳过文件。
+        ordered = reversed(sources) if specs and specs[0][1] else sources
+        for rank, (ref, query) in ordered:
             with self._select_data(ref) as data:
+                if check_part is not None:
+                    check_part(data)
+                if len(sources) == 1:
+                    rows = data.query(query.sql, params=query.params)
+                    # SQLite 可能把缺失的双引号排序列当作常量，单文件也要核对返回列。
+                    if rows:
+                        for field, _ in specs:
+                            self._row_sort_value(rows[0], field)
+                    return [(rank, row) for row in rows]
                 stream = (data._query_cursor(query.sql, query.params)
                           if self._storage_engine == 'sqlite'
                           else nullcontext(data.query(query.sql, params=query.params)))

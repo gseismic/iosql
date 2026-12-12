@@ -66,3 +66,4 @@
 | 2026-12-13 05:55 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) | 进行中 | 对照 PostgreSQL 写入校验、目录有序查询和 Web 分页的成本及正确性。 |
 | 2026-12-13 05:58 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | 完成 PostgreSQL 写入校验评估，保留目录检查，专项 230 项通过。 |
 | 2026-12-13 06:08 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | 有序限量查询按页归并并保留并列顺序，补齐 OR 缺表报错和对照基准 |
+| 2026-12-13 06:12 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | Web 首页每文件仅申请一次租约，保留 NULL 检查、跨文件重复项与游标顺序 |

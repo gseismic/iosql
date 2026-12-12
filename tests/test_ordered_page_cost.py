@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from iosql import Case, Database, Partition, Segment
-from iosql.exception import UnsafeOperation
+from iosql.exception import BadArgument, UnsafeOperation
 
 
 @pytest.mark.parametrize("direction", ["asc", "desc"])
@@ -59,6 +59,17 @@ def test_descending_ties_preserve_original_file_order(tmp_path):
         table.write([{"ts": ts, "v": "A" if ts % 2 else "a"} for ts in range(9)])
         expected = table.select(order_by="v desc")
         assert table.select(order_by="v desc", limit=3) == expected[:3]
+
+
+def test_single_file_must_have_physical_order_column(tmp_path):
+    with Database(f"sqlite://{tmp_path / 'schema'}") as db:
+        table = db.table("items", pk="id", columns={"id": "integer", "score": "integer"})
+        table.write({"id": 1, "score": 42})
+        path = table._physical_part_refs(lightweight=True)[0].path
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("ALTER TABLE data RENAME COLUMN score TO missing")
+        with pytest.raises(BadArgument, match="score"):
+            table.select(order_by="score", limit=1)
 
 
 def test_ordered_limit_does_not_trust_partition_names_or_hide_missing_files(tmp_path):
