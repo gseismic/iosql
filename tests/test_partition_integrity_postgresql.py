@@ -341,6 +341,47 @@ def test_pg_force_rebinds_empty_persisted_contract_atomically(pg_uri):
             db.table("events", partition=_duration("1day"), **args)
 
 
+def test_pg_layout_reuse_checks_current_bounds_even_when_count_and_names_match(pg_uri, monkeypatch):
+    with Database(pg_uri) as db, closing(psycopg2.connect(pg_uri)) as external:
+        external.autocommit = True
+        table = db.table("events", pk=["ts"], columns={"ts": "integer"},
+                         partition=Partition.range("ts", 100))
+        table.write([{"ts": i * 100} for i in range(12)])
+        table.write({"ts": 1})
+        original = table._partition_bounds_equal
+        checks = []
+
+        def counted(*args, **kwargs):
+            checks.append(args[0])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(table, "_partition_bounds_equal", counted)
+        table.write([{"ts": 2}, {"ts": 102}])
+        assert not checks
+        # 保持名称、数量和 OID 不变，仅将最后一个分区的上界向外扩展。
+        with external.cursor() as cur:
+            cur.execute("SELECT tableoid::regclass::text FROM events WHERE ts = 1100")
+            child = sql.Identifier(cur.fetchone()[0])
+            cur.execute(sql.SQL("ALTER TABLE events DETACH PARTITION {}").format(child))
+            cur.execute(sql.SQL("ALTER TABLE events ATTACH PARTITION {} "
+                                "FOR VALUES FROM (1100) TO (1210)").format(child))
+        with pytest.raises(TableSpecConflict, match="边界"):
+            table.write({"ts": 3})
+        assert checks
+        assert table.count_rows() == 15
+
+
+def test_pg_cached_partition_bounds_do_not_survive_rollback(pg_uri):
+    with Database(pg_uri) as db:
+        table = db.table("events", pk=["ts"], columns={"ts": "integer"}, partition=_duration("1day"))
+        table.write({"ts": 0})
+        table.write({"ts": 86400000}, commit=False)
+        table.write({"ts": 86400001}, commit=False)
+        table.close()
+        table.write({"ts": 86400002})
+        assert table.select(order_by="ts") == [{"ts": 0}, {"ts": 86400002}]
+
+
 def test_pg_uncommitted_first_write_holds_layout_lock_until_rollback(pg_uri):
     args = {"pk": ["ts"], "columns": {"ts": "integer"}}
     first = Database(pg_uri)

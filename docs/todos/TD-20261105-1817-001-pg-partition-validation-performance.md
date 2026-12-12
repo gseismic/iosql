@@ -13,3 +13,9 @@
 目标是评估减少重复目录扫描的可能性，例如具备可靠失效条件的布局版本或缓存；不能仅依赖进程内缓存而漏掉其他实例和外部 DDL。价值是降低高分区数、小批量写入时的开销，同时保留当前防止错误路由的保护。优先级待评估。
 
 完成标准：比较有代表性的分区数、写入批量与并发场景，记录改进前后耗时；验证多个实例、外部 DDL、事务回滚、历史布局及权限异常时仍能发现不兼容分区；说明缓存失效、兼容性和测试环境。此条目是待评估建议，不代表已决定采用具体方案。
+
+## 2026-12-13 05:58 完成隔离实例对照评估
+
+Codex（基于 GPT-6，精确模型 ID 未提供），时间均为 Asia/Shanghai。状态由“待评估”变为“已完成”。用户本轮要求继续复查和优化性能。验证版本为 WORKTREE，基准 `f8b55af9faf949c5bfbda17e131f08c404432738`，改动为 `iosql/engines/postgresql/table.py`、`benchmarks/benchmark_partition_validation.py` 和 `tests/test_partition_integrity_postgresql.py`。详见 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance.md` 与 `docs/plans/PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md`。
+
+在 PostgreSQL 14.19 的 1、100 和 500 个预建日分区上比较单行、每批 64 行及两个独立会话并发单行写。500 分区的单行中位数两轮均值由 24.014 ms 降至 13.216 ms，双会话由 46.288 ms 降至 27.405 ms。仍在同一事务持锁读取完整目录，仅复用内置 BIGINT duration/range 在契约和全部边界一致时的只读解析结果。日历历史修复保持独立，未放宽对权限、DDL、回滚和控制契约的检查。新用例及相邻专项 230 项通过。

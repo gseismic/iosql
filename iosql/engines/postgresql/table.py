@@ -11,6 +11,7 @@ import sys
 import json
 from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import Any, Dict, List
 import arrow
 import psycopg2
@@ -18,7 +19,7 @@ from dateutil.tz import resolve_imaginary
 from psycopg2 import sql
 
 from ...table import BaseTable, resolve_select_fields
-from ...partition import Partition, CalendarPartition
+from ...partition import Partition, CalendarPartition, DurationPartition, RangePartition
 from ...core.query import Where
 from ...migration import OMITTED
 from ...exception import BadArgument, SchemaConflict, TableSpecConflict, UnsafeOperation
@@ -168,6 +169,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
         self._contract = None
         self._primary_key = []
         self._declared_column_types = {}
+        self._integer_layout = None
         self._table_created = False
         # current_schema() 缓存，避免 public 硬编码
         self._schema = None
@@ -864,9 +866,9 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                             '请联系表所有者授权，避免并发 ATTACH/DETACH 穿过校验'
                         ) from exc
                 children = self._inspect_native_layout(partition)
-                self._check_partition_marker(partition, children)
+                markers = self._check_partition_marker(partition, children)
                 self._check_control_partition(partition, children, update=True)
-                self._ensure_partition_marker(partition, children)
+                self._ensure_partition_marker(partition, markers)
             if partition is None:
                 # No partitioning - insert all into single table
                 rows_written = self._insert_into_table(
@@ -885,9 +887,15 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                         partitioned_data[key] = []
                     partitioned_data[key].append(row)
                 
+                # 同批次跨多个分区时只建一次索引。日历旧边界可能在修复时改变。
+                calendar = isinstance(partition, CalendarPartition)
+                known_bounds = None
+                if not calendar and len(partitioned_data) > 1:
+                    known_bounds = {child['bounds'] for child in children}
                 for part_key, part_rows in partitioned_data.items():
-                    self._check_legacy_transition_overlap(partition, part_key, part_rows, children)
-                    self._repair_legacy_calendar_boundaries(partition, part_key, part_rows, children)
+                    if calendar:
+                        self._check_legacy_transition_overlap(partition, part_key, part_rows, children)
+                        self._repair_legacy_calendar_boundaries(partition, part_key, part_rows, children)
                     rows_written += self._insert_partition(
                         part_key,
                         part_rows,
@@ -896,6 +904,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                         replace=replace,
                         ignore=ignore,
                         children=children,
+                        known_bounds=known_bounds,
                     )
         return WriteResult(
             rows_seen=len(data),
@@ -1066,7 +1075,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
     
     def _insert_partition(self, part_key, data: List[Dict], partition: Partition,
                          pk=None,
-                         replace=False, ignore=False, children=None):
+                         replace=False, ignore=False, children=None, known_bounds=None):
         """Insert data into a specific native partition."""
         return self._insert_into_native_partition(
             part_key,
@@ -1076,11 +1085,12 @@ class Table(PostgreSQLQueryMixin, BaseTable):
             replace=replace,
             ignore=ignore,
             children=children,
+            known_bounds=known_bounds,
         )
     
     def _insert_into_native_partition(self, part_key, data: List[Dict], partition: Partition,
                                     pk=None,
-                                    replace=False, ignore=False, children=None):
+                                    replace=False, ignore=False, children=None, known_bounds=None):
         """Insert into a native PostgreSQL partition.
 
         分区不存在则创建；同名分区已存在时校验边界，边界不一致立即报错，
@@ -1096,8 +1106,11 @@ class Table(PostgreSQLQueryMixin, BaseTable):
             rows=data,
         )
         # 旧版或外部创建的子表可能使用不同名称；边界一致时交给父表路由。
-        if any(child['bounds'] == (start_bound, end_bound) and child['legacy_bounds'] is None
-               for child in children or []):
+        bounds = (start_bound, end_bound)
+        exists = bounds in known_bounds if known_bounds is not None else any(
+            child['bounds'] == bounds and child['legacy_bounds'] is None for child in children or ()
+        )
+        if exists:
             return self._insert_into_table(data, self._table_name, pk=pk, replace=replace, ignore=ignore)
         existing_bound = self._existing_partition_bounds(partition_name)
         if (existing_bound is not None and
@@ -1260,8 +1273,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                                (json.dumps(updated), self._schema_name(),
                                 self._table_name, self._qualified_relation()))
 
-    def _ensure_partition_marker(self, partition, children):
-        markers = self._check_partition_marker(partition, children)
+    def _ensure_partition_marker(self, partition, markers):
         expected = self._partition_marker(partition)
         if markers == [expected]:
             return
@@ -1298,6 +1310,14 @@ class Table(PostgreSQLQueryMixin, BaseTable):
             rows = cursor.fetchall()
         children = []
         kind = self._pg_column_type(self._partition_column_type(partition))
+        # 只复用对同一组整数边界的解析。每次仍读取目录，外部 DDL、回滚、
+        # 同名分区重新挂接或契约变化都会参与完整比较。每张表只保留最近一份。
+        signature = None
+        if kind == 'BIGINT' and type(partition) in (DurationPartition, RangePartition):
+            signature = (type(partition), partition.to_meta(), rows)
+            cached = self._integer_layout
+            if cached is not None and cached[0] == signature:
+                return cached[1]
         for schema, name, expression in rows:
             match = _PARTITION_BOUNDS_RE.search(str(expression or ''))
             if not match:
@@ -1331,6 +1351,9 @@ class Table(PostgreSQLQueryMixin, BaseTable):
             children.append({'schema': schema, 'name': name, 'bounds': bounds,
                              'legacy_bounds': legacy_bounds if legacy else None,
                              'legacy_tzday': legacy_tzday})
+        if signature is not None:
+            children = tuple(MappingProxyType(child) for child in children)
+            self._integer_layout = (signature, children)
         return children
 
     def _repair_legacy_calendar_boundaries(self, partition, part_key, rows, children):
