@@ -62,3 +62,4 @@
 | 2026-12-13 05:18 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 修复 Web 精确筛选和歧义条件导致的误删，HTTP 与图表 120 项通过。 |
 | 2026-12-13 05:23 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 组合条件与时序限制可同时使用，独立数据库专项 236 项通过。 |
 | 2026-12-13 05:43 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 分项完成 | 修复 PostgreSQL 权限测试对无密码登录的依赖，专项 61 项及查询凭据用例通过。 |
+| 2026-12-13 05:49 | [全库修复复查](PLAN-20261213-001-model-unknown-review-followup.md) / [结果](PLAN-20261213-001-model-unknown-review-followup-OUTCOME.md) | 已完成 | 8 项独立修复。非浏览器用例合并复测后 1838 通过、27 跳过，Chrome 63 项和独立大分区用例通过。 |
