@@ -45,3 +45,7 @@
 主机系统盘曾使独立示例测试在写入 SQLite 时产生磁盘 I/O 错误。修复示例测试隔离后，最终全量回归使用逐文件核对过的源码副本和内存卷。Windows 盘符规则使用 `ntpath` 对照并经迁移、恢复入口验证。实机验证在 macOS 上完成。
 
 已归档 [latest 重复 symbol](../known-issues/KI-20261122-1526-001-latest-duplicate-symbols.md) 和 [CLI 测试兼容性](../todos/TD-20261115-1621-001-cli-test-dependency-compatibility.md)。Review 同时引用了此前的 [Web 有序首页开销](../known-issues/KI-20261105-2142-001-web-ordered-first-page.md) 和 [PostgreSQL 高分区数校验开销](../todos/TD-20261105-1817-001-pg-partition-validation-performance.md)。
+
+## 提交记录
+
+2026-12-13 04:45（Asia/Shanghai），本次修复工作及其计划、结果和相关记录提交为 `7ca78a016f6bab79a62089b15fb1d10054b53435`，分支为 `master`，尚未推送。该提交前执行的 `git diff --check` 通过；本次提交请求没有另行运行测试，以上测试结果来自 2026-11-29 的实施验证。

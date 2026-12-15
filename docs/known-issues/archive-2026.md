@@ -10,4 +10,4 @@
 | KI-20261105-1626-003 | PostgreSQL 可绑定不同分区粒度并产生混合布局 | 已解决（WORKTREE） | 2026-11-05 18:20 | [详情](KI-20261105-1626-003-postgresql-partition-contract.md) |
 | KI-20261105-1626-004 | 多日 calendar 分区跨年时可能产生重叠边界 | 已解决（WORKTREE） | 2026-11-05 18:20 | [详情](KI-20261105-1626-004-calendar-multiday-year-boundary.md) |
 | KI-20261105-1628-001 | timeseries 的 calendar 字符串导致时间契约错误 | 已解决（WORKTREE） | 2026-11-05 18:20 | [详情](KI-20261105-1628-001-calendar-string-timeseries.md) |
-| KI-20261122-1526-001 | latest 重复 symbol 的跨后端结果差异 | 已解决（WORKTREE） | 2026-11-29 17:31 | [详情](KI-20261122-1526-001-latest-duplicate-symbols.md) |
+| KI-20261122-1526-001 | latest 重复 symbol 的跨后端结果差异 | 已解决（7ca78a0） | 2026-11-29 17:31 | [详情](KI-20261122-1526-001-latest-duplicate-symbols.md) |
