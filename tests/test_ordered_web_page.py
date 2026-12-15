@@ -1,6 +1,8 @@
 """有序首页在同一次文件访问内检查 NULL，同时保持分页的完整性。"""
 
+import sqlite3
 from collections import Counter
+from contextlib import closing
 
 import pytest
 
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from iosql import Database, Partition, Segment
 from iosql.engines.sqlite.table import Table
+from iosql.utils.mysqlite.table import Table as PhysicalTable
 from iosql.web import create_app
 
 
@@ -40,6 +43,56 @@ def test_first_page_visits_each_file_once(tmp_path, monkeypatch, direction, segm
         assert [r["id"] for r in response.json()["rows"]] == ([0, 1] if direction == "asc" else [11, 10])
         assert len(visits) == 4
         assert set(visits.values()) == {1}
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+@pytest.mark.parametrize("segmented", [False, True])
+def test_first_page_sorts_full_rows_only_for_competing_files(tmp_path, monkeypatch, direction, segmented):
+    uri = f"sqlite://{tmp_path / 'db'}"
+    options = {"segment": Segment.rows(max_rows=10)} if segmented else {}
+    rows = [{"ts": i, "id": i % 3, "text": str(i)} for i in range(80)]
+    with Database(uri) as db:
+        table = db.table("ticks", pk=["id", "ts"], partition=Partition.range("ts", 10),
+                         columns={"id": "integer", "ts": "integer", "text": "text"}, **options)
+        table.write(rows)
+        refs = table._physical_part_refs(lightweight=True)
+    reverse = direction == "desc"
+    queries = []
+    original = PhysicalTable._query_cursor
+
+    def track(data, sql, params=None):
+        if data._table_name == "data" and "order by" in sql.lower():
+            queries.append((sql, params))
+        return original(data, sql, params)
+
+    monkeypatch.setattr(PhysicalTable, "_query_cursor", track)
+    with TestClient(create_app(uri), base_url="http://localhost") as client:
+        url = "/api/table/ticks/rows"
+        params = {"order_by": f"ts {direction}", "limit": 4}
+        response = client.post(url, json=params)
+        assert response.status_code == 200, response.text
+        expected = rows[::-1] if reverse else rows
+        assert response.json()["rows"] == expected[:4]
+        assert sum("select *" in sql.lower() for sql, _ in queries) == 1
+        assert sum(args == [1] for _, args in queries) == len(refs) - 1
+
+        queries.clear()
+        second = client.post(url, json=dict(params, cursor=response.json()["next_cursor"]))
+        assert second.status_code == 200, second.text
+        assert second.json()["rows"] == expected[4:8]
+        assert all("where" in sql.lower() for sql, _ in queries)
+
+        # 在原先落后的文件写入越界且领先的值，保持 WAL 打开。
+        victim = refs[0] if reverse else refs[-1]
+        ts = 999 if reverse else -1
+        index = 0 if reverse else -1
+        with closing(sqlite3.connect(victim.path)) as writer:
+            writer.execute("UPDATE data SET ts = ? WHERE ts = ?", (ts, rows[index]["ts"]))
+            writer.commit()
+            rows[index]["ts"] = ts
+            response = client.post(url, json=params)
+            assert response.status_code == 200, response.text
+            assert response.json()["rows"] == sorted(rows, key=lambda row: row["ts"], reverse=reverse)[:4]
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "parquet"])

@@ -70,3 +70,5 @@
 | 2026-12-13 06:15 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | PostgreSQL one 只取最终两行，保留原用户限制、分组和排序 |
 | 2026-12-13 06:18 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 分项完成 | 单次物理文件枚举只读一次清单，避免 Parquet 逐分区扫描与重复契约解析 |
 | 2026-12-13 06:32 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 已完成 | 五项改动分别提交。按 ID 去重后非浏览器 1865 通过、27 跳过，浏览器 63 项和独立大分区测试通过，已交接。 |
+| 2026-12-16 06:42 | [SQLite 多文件有序首页](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page.md) | 进行中 | 分别核对连接周转、覆盖索引与全行排序成本，保留真实文件校验。 |
+| 2026-12-16 06:57 | [SQLite 多文件有序首页](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page.md) / [结果](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page-OUTCOME.md) | 已完成（WORKTREE） | 主键非首列分区排序先核对实际首键，优先复用缓存连接。相关回归 920 通过、12 跳过，仍逐文件访问。 |

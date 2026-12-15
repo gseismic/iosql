@@ -559,7 +559,8 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         layout = hashlib.sha256(json.dumps((tokens, version)).encode()).hexdigest()
         context = {'table': table.table_name, 'layout': layout, 'order': order_cols, 'direction': direction}
         values, part = _read_page_cursor(cursor, context)
-        columns = table.spec().columns
+        spec = table.spec()
+        columns = spec.columns
         specs = table._parse_order_by(order)
         order_sql = table._order_by_sql(order, '*', columns)
         # 同键时按原游标的文件字符串排序。访问顺序不参与并列裁决。
@@ -586,7 +587,10 @@ def physical_page(table, order_cols, direction, user_expr, cursor, limit):
         check = None
         if cursor is None and reverse:
             check = _descending_null_check(table, order_cols[0], table._build_where(user_expr), columns)
-        candidates = table._ordered_limit_rows(sources, specs, limit + 1, check_part=check)
+        probe = None
+        if len(sources) > 1 and cursor is None and user_expr is None:
+            probe = table._page_key_probe(specs, order_sql, columns, spec.primary_key)
+        candidates = table._ordered_limit_rows(sources, specs, limit + 1, check_part=check, probe=probe)
         rows = [dict(row) for _, row in candidates[:limit]]
         if cursor is None and rows and rows[0][order_cols[0]] is None:
             _reject_null_sort(order_cols[0])
@@ -866,7 +870,7 @@ def _register_read_routes(app: FastAPI) -> None:
                 columns = table._physical_column_types(spec)
                 check = _descending_null_check(table, col, where, columns)
                 rows = [dict(row) for row in table._select_ordered_rows(
-                    '*', where, columns, applied, limit + 1, check_part=check,
+                    '*', where, columns, applied, limit + 1, primary_key=pk_cols, check_part=check,
                 )]
         else:
             rows = table.select(

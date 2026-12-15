@@ -3871,7 +3871,9 @@ class Table(TimeseriesQueryMixin, BaseTable):
             return [dict(row) for row in result] if to_dict else result
 
         if order_by and limit is not None:
-            full_data = self._select_ordered_rows(fetch_fields, w, column_types, order_by, limit)
+            full_data = self._select_ordered_rows(
+                fetch_fields, w, column_types, order_by, limit, primary_key=meta.get('pk'),
+            )
         else:
             full_data = []
             for ref, query in self._select_queries_for_where(fetch_fields, w, column_types):
@@ -4278,23 +4280,43 @@ class Table(TimeseriesQueryMixin, BaseTable):
             except NoSuchTable as exc:
                 raise UnsafeOperation(f'已登记的分区文件缺少 data 表: {ref.path}') from exc
 
-    def _select_ordered_rows(self, fields, where, columns, order_by, limit, *, check_part=None):
+    def _select_ordered_rows(self, fields, where, columns, order_by, limit, *, primary_key, check_part=None):
         specs = self._parse_order_by(order_by)
+        order_sql = self._order_by_sql(order_by, fields, columns)
         queries = self._select_queries_for_where(
             fields, where, columns,
-            order_by_sql=self._order_by_sql(order_by, fields, columns), limit=limit,
+            order_by_sql=order_sql, limit=limit,
         )
-        ranked = self._ordered_limit_rows(list(enumerate(queries)), specs, limit, check_part=check_part)
+        sources = list(enumerate(queries))
+        probe = None
+        if len(sources) > 1 and fields == '*' and not where.or_and_cases:
+            probe = self._page_key_probe(specs, order_sql, columns, primary_key)
+        ranked = self._ordered_limit_rows(sources, specs, limit, check_part=check_part, probe=probe)
         return [row for _, row in ranked]
 
-    def _ordered_limit_rows(self, sources, specs, limit, *, check_part=None):
+    def _page_key_probe(self, specs, order_sql, columns, primary_key):
+        """分区键在复合主键中但不在首位时，只查排序键可利用覆盖索引。"""
+        if self._storage_engine != 'sqlite' or not specs or not primary_key:
+            return None
+        fields = [field for field, _ in specs]
+        if (fields[0] != getattr(self._partition, 'TS_COL', None)
+                or fields[0] == primary_key[0] or not set(fields).issubset(primary_key)):
+            return None
+        return build_select_cases_query(
+            _PART_DATA_TABLE_NAME, fields, None, columns,
+            order_by_sql=order_sql, limit=1,
+        )
+
+    def _ordered_limit_rows(self, sources, specs, limit, *, check_part=None, probe=None):
         """归并文件内已排序的结果。返回来源序号和行，序号决定跨文件并列顺序。"""
         sort_key = self._row_sort_key(specs) if len(sources) > 1 else None
         candidates = []
         cutoff = None
         # 改变访问次序仅为尽早取得较好的门槛，不能依据分区名跳过文件。
-        ordered = reversed(sources) if specs and specs[0][1] else sources
-        for rank, (ref, query) in ordered:
+        pending = list(sources) if specs and specs[0][1] else list(reversed(sources))
+        prefer_cached = self._storage_engine == 'sqlite' and len(sources) > self.max_open_partitions
+        while pending:
+            rank, (ref, query) = pending.pop()
             with self._select_data(ref) as data:
                 if check_part is not None:
                     check_part(data)
@@ -4305,6 +4327,14 @@ class Table(TimeseriesQueryMixin, BaseTable):
                         for field, _ in specs:
                             self._row_sort_value(rows[0], field)
                     return [(rank, row) for row in rows]
+                if probe is not None and cutoff is not None:
+                    # 用文件中的实际首键和原始序号判定。只有可能入选时才对整行排序。
+                    try:
+                        best = data.query(probe.sql, params=probe.params)
+                    except NoSuchColumn as exc:
+                        raise BadArgument(f'order_by 排序列缺失: {exc}') from exc
+                    if not best or not (sort_key(best[0]), rank) < cutoff:
+                        continue
                 stream = (data._query_cursor(query.sql, query.params)
                           if self._storage_engine == 'sqlite'
                           else nullcontext(data.query(query.sql, params=query.params)))
@@ -4320,6 +4350,13 @@ class Table(TimeseriesQueryMixin, BaseTable):
                             candidates.sort(key=itemgetter(0))
                             del candidates[limit:]
                             cutoff = candidates[-1][0]
+            if prefer_cached and cutoff is not None:
+                # 首次攒够一页后，优先使用尚未被 LRU 逐出的连接。快照只决定
+                # 访问次序，每个文件仍需重新检查并取得租约。
+                with self._db_parts_condition:
+                    cached = set(self._db_parts)
+                pending.sort(key=lambda source: source[1][0].path in cached)
+                prefer_cached = False
         candidates.sort(key=itemgetter(0))
         return [(rank, row) for (_, rank), row in candidates[:limit]]
 

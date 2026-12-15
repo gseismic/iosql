@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from iosql import Case, Database, Partition, Segment
-from iosql.exception import BadArgument, UnsafeOperation
+from iosql.exception import BadArgument, SchemaConflict, UnsafeOperation
+from iosql.utils.mysqlite.connection_pool import DatabaseConnectionPool
 
 
 @pytest.mark.parametrize("direction", ["asc", "desc"])
@@ -28,6 +29,55 @@ def test_sqlite_ordered_limit_discards_losing_file_tails(tmp_path, monkeypatch, 
         seq = range(20) if direction == "asc" else range(1199, 1179, -1)
         assert [tuple(row) for row in result] == [(ts % 2,) for ts in seq]
         assert len(visits) <= 20 + 11
+        assert not any(table._db_parts_leases.values())
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_repeated_page_reuses_cached_partitions_before_eviction(tmp_path, monkeypatch, direction):
+    with Database(f"sqlite://{tmp_path / 'pages'}", max_open_partitions=3) as db:
+        table = db.table("ticks", pk="ts", columns={"ts": "integer"},
+                         partition=Partition.range("ts", 10))
+        table.write([{"ts": i} for i in range(80)])
+        order = "ts " + direction
+        expected = table.select(order_by=order)[:5]
+        assert table.select(order_by=order, limit=5) == expected
+        created = []
+        original = DatabaseConnectionPool._create_connection
+
+        def track(pool):
+            if Path(pool.db_file).parent.name == "data":
+                created.append(pool.db_file)
+            return original(pool)
+
+        monkeypatch.setattr(DatabaseConnectionPool, "_create_connection", track)
+        assert table.select(order_by=order, limit=5) == expected
+        # 先读最有希望的一个文件，再使用缓存中剩余的两个文件。
+        assert len(created) <= 6
+        assert len(table._db_parts) <= 3
+        assert not any(table._db_parts_leases.values())
+
+
+def test_ordered_key_probe_respects_ties_and_reports_missing_column(tmp_path):
+    with Database(f"sqlite://{tmp_path / 'db'}", max_process_connections=1) as db:
+        table = db.table("ticks", pk=["symbol", "ts"], partition=Partition.range("ts", 10),
+                         columns={"ts": "integer", "symbol": "TEXT COLLATE NOCASE", "v": "integer"})
+        table.write([{"ts": 10 * i, "symbol": "a" if i % 2 else "A", "v": i} for i in range(8)])
+        refs = table._physical_part_refs(lightweight=True)
+        # 模拟旧分区中同值且 NOCASE 并列的记录，降序会先访问文件序号最大的行。
+        for ref in refs:
+            with closing(sqlite3.connect(ref.path)) as conn:
+                conn.execute("UPDATE data SET ts = 0")
+                conn.commit()
+        order = "ts desc, symbol"
+        result = table.select(order_by=order, limit=2)
+        assert [r["v"] for r in result] == [0, 1]
+        with closing(sqlite3.connect(refs[0].path)) as conn:
+            conn.execute("ALTER TABLE data RENAME COLUMN symbol TO missing")
+        with pytest.raises(BadArgument, match="symbol"):
+            table.select(order_by=order, limit=2)
+        # 显式投影仍要验证每个文件的返回列，不能只检查排序键。
+        with pytest.raises(SchemaConflict, match="symbol"):
+            table.select(["symbol"], order_by="ts desc", limit=2)
         assert not any(table._db_parts_leases.values())
 
 

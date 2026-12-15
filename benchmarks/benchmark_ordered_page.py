@@ -13,7 +13,11 @@ from iosql import Database, Partition, Segment
 
 
 def measure(name, read, expected, repeats):
-    if read() != expected:
+    # 本用例第一次调用；前面的写入和其他用例可能已预热系统缓存。
+    start = time.perf_counter_ns()
+    result = read()
+    first_ms = (time.perf_counter_ns() - start) / 1_000_000
+    if result != expected:
         raise RuntimeError(f'{name} 预热结果与全局排序不符')
     samples = []
     for _ in range(repeats):
@@ -31,7 +35,7 @@ def measure(name, read, expected, repeats):
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    print(json.dumps(dict(case=name, median_ms=round(statistics.median(samples), 3),
+    print(json.dumps(dict(case=name, first_ms=round(first_ms, 3), median_ms=round(statistics.median(samples), 3),
                           peak_mib=round(peak / 1024**2, 3))), flush=True)
 
 
@@ -42,9 +46,12 @@ def benchmark(uri, args):
                 'v desc, ts': sorted(rows, key=lambda r: (-r['v'], r['ts']))[:args.limit]}
     layouts = {'flat': dict(partition=Partition.range('ts', args.rows)),
                'seg': dict(segment=Segment.rows(max_rows=args.rows))}
+    if args.layout:
+        layouts = {args.layout: layouts[args.layout]}
+    pk = ['id', 'ts'] if args.time_last_pk else ['ts', 'id']
     with Database(uri) as db:
         for name, layout in layouts.items():
-            table = db.table(name, pk=['ts', 'id'], **layout,
+            table = db.table(name, pk=pk, **layout,
                              columns={'ts': 'integer', 'id': 'integer', 'v': 'integer', 'text': 'text'})
             table.write(rows)
             for order, page in expected.items():
@@ -71,6 +78,8 @@ def main():
     parser.add_argument('--rows', type=int, default=300)
     parser.add_argument('--limit', type=int, default=200)
     parser.add_argument('--repeats', type=int, default=5)
+    parser.add_argument('--layout', choices=['flat', 'seg'], help='仅测试按时间分区或仅按行数分段的布局')
+    parser.add_argument('--time-last-pk', action='store_true', help='使用 (id, ts) 主键，按 ts 排序需要额外排序')
     parser.add_argument('--web', action='store_true', help='附加 Web 请求测试，需要安装 UI 依赖和 httpx')
     args = parser.parse_args()
     if min(args.files, args.rows, args.limit, args.repeats) < 1 or (args.web and args.limit > 5000):
