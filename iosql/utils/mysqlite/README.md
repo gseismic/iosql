@@ -68,6 +68,8 @@ table.insert_all(
 
 旧版 mysqlite 的参数绑定可能把 NumPy 数值标量保存为 BLOB。升级后，按原 NumPy 参数查询会绑定原生数值。对于同一把键，`insert()` 和 `insert_all()` 如果找到匹配旧参数字节的 BLOB 会报错，避免覆盖写入新增第二行。要读取旧键，可把已知 NumPy 标量用 `memoryview(old_key).tobytes()` 显式绑定为 BLOB。
 
+如果复合主键中包含 NumPy 数值且省略了其他键列，检查会采用 SQLite 的字面量默认值。遇到 `CURRENT_TIMESTAMP` 等无法安全复现的默认表达式时，请显式提供全部主键字段。
+
 先在数据库副本上确认哪些行来自旧 NumPy 写入，再指定原始 dtype 和字节序。下面的 `feed` 条件代表已经确认来源的业务字段。
 
 ```python
@@ -99,6 +101,8 @@ table.delete(where="order_id=1 AND line_id=2")
 
 表结构变化会自动失效缓存；如果通过 `db.execute()` 或外部连接直接执行了 DDL，请在使用 `column_info()` / `default_values()` / `pk()` 前手动调用 `table.invalidate_cache()`。
 
+列表或元组形式的 `fields` 只接受物理列名，拼错列名会报错。字符串形式的 `fields` 可使用 SQL 表达式。建索引前也会核对目标列。
+
 `mysqlite` 的 `where` 是原始 SQL 字符串。不要把未验证的外部输入直接拼入 `where` 或 `query_all()`。
 
 ## 连接池
@@ -121,7 +125,8 @@ db.force_close_all_connections()
 `max_process_connections` 是进程内所有 mysqlite 连接池共享的真实连接预算：
 有活跃池时取活跃池声明上限的最小值（尊重正在使用的保守池），
 全部空闲时取各池声明上限的最大值（空闲的保守临时池不会永久压缩全局预算）。
-预算耗尽时会回收其他池的空闲连接。
+新建和复用连接都要满足预算。等待额度时可以复用本池刚归还的连接，也可以回收其他池的空闲连接。
+如果当前线程持有的连接已占满可用额度，再申请其他池的连接会立即报错。请先退出已持有的连接上下文，或调整 `max_process_connections`。
 
 `get_connection()` 在同一线程内可重入：嵌套调用复用同一连接（`max_connections=1`
 时在外层连接中调用需要连接的 API 不会死锁）。
@@ -144,7 +149,11 @@ with db.transaction():
     table.insert({"id": 2, "name": "Bob"})
 ```
 
-`transaction()` 正常退出时提交，异常退出时回滚。`commit()` 和 `rollback()` 只在活跃事务上下文中可用。
+最外层 `transaction()` 正常退出时提交，异常退出时回滚。嵌套调用使用 SQLite 保存点。内层抛出异常后，外层可以捕获异常并继续写入。内层调用 `db.rollback()` 只回滚到当前保存点，`db.commit()` 仅允许在最外层事务中调用。
+
+如果通过 `get_connection()` 手动开启了原生事务，请先在原连接上完成提交或回滚，再进入 `transaction()` 或调用自带事务的批量写入。请勿在保存点内直接对原生连接执行提交或回滚。
+
+Python 3.12 及以上使用 `sqlite3.LEGACY_TRANSACTION_CONTROL`。驱动参数 `autocommit=True` 和 `autocommit=False` 都会被拒绝。要控制 mysqlite 的单条语句自动提交，请用 `Database(auto_commit=...)`。
 
 ## 示例
 

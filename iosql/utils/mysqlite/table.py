@@ -75,16 +75,11 @@ class Table:
         self._table_name = table_name
         self.verbose = self.database.verbose
         
-        # Cache for frequently accessed properties
-        self._table_info_cache: Optional[List[Dict]] = None
-        self._default_values_cache: Optional[Dict[str, Any]] = None
-        self._pk_cache: Optional[List[str]] = None
-    
-    def _invalidate_cache(self) -> None:
-        """Invalidate cached table information when table structure changes"""
         self._table_info_cache = None
-        self._default_values_cache = None
-        self._pk_cache = None
+
+    def _invalidate_cache(self) -> None:
+        self._table_info_cache = None
+        self.database._schema_changed(self)
 
     def invalidate_cache(self) -> None:
         """清除本对象缓存的表结构（列类型 / 默认值 / 主键）。
@@ -282,11 +277,16 @@ class Table:
                 pass
 
     def create_index(self, column: str, order: str = 'asc', exist_ok: bool = False) -> None:
-        sql = getsql_create_index(self._table_name, column, order=order,
-                                  if_not_exists=exist_ok)
-        if self.verbose >= 1:
-            logger.info(f'Create Index on `{column}` {order}')
-        self.execute(sql, commit=True)
+        with self.database.transaction() as conn:
+            names = {sqlite_identifier_key(item[1]) for item in conn.execute(
+                f'PRAGMA table_xinfo({quoted_sql_text(self._table_name)})'
+            )}
+            if not names:
+                raise NoSuchTable(self._table_name)
+            if sqlite_identifier_key(column) not in names:
+                raise NoSuchColumn(column)
+            sql = getsql_create_index(self._table_name, column, order=order, if_not_exists=exist_ok)
+            self.execute(sql, commit=True)
 
     def _handle_error_on_connection(self, e: Exception, conn: sqlite3.Connection) -> None:
         """翻译 sqlite 错误为模块异常类型。
@@ -483,7 +483,8 @@ class Table:
         if fields is None:
             field_string = '*'
         elif isinstance(fields, (tuple, list)):
-            field_string = ','.join(quoted_sql_text(field) for field in fields)
+            table = quoted_sql_text(self._table_name)
+            field_string = ','.join(f'{table}.{quoted_sql_text(field)}' for field in fields)
         elif isinstance(fields, str):
             field_string = fields
         else:
@@ -590,25 +591,43 @@ class Table:
             raise
         return True
 
+    @staticmethod
+    def _literal_key_default(cursor, field, expression):
+        # 只让 SQLite 解释确定的字面量，动态表达式再次求值可能与 INSERT 不同。
+        if expression is None:
+            return None
+        literal = expression.strip()
+        if not re.fullmatch(
+            r"NULL|TRUE|FALSE|'(?:[^']|'')*'|X'(?:[0-9a-f]{2})*'|"
+            r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?",
+            literal, re.IGNORECASE | re.ASCII,
+        ):
+            raise BadArgument(f'无法安全确定主键 {field!r} 的默认值，请显式提供所有主键字段')
+        return cursor.execute(f'SELECT {literal}').fetchone()[0]
+
     def _check_legacy_numpy_keys(self, cursor, rows):
         if not _sqlite_sql._has_np:
             return
         table = quoted_sql_text(self._table_name)
-        pk = [item[1] for item in cursor.execute(f'PRAGMA table_info({table})') if item[5]]
+        defaults = {item[1]: item[4] for item in cursor.execute(f'PRAGMA table_info({table})') if item[5]}
+        pk = list(defaults)
         if not pk:
             return
         comparisons = None
         for row in rows:
-            if not all(field in row for field in pk):
-                aliases = {sqlite_identifier_key(name): value for name, value in row.items()}
-                if not all(sqlite_identifier_key(field) in aliases for field in pk):
-                    continue
-                values = [aliases[sqlite_identifier_key(field)] for field in pk]
-            else:
+            missing = []
+            if all(field in row for field in pk):
                 values = [row[field] for field in pk]
+            else:
+                aliases = {sqlite_identifier_key(name): value for name, value in row.items()}
+                names = [sqlite_identifier_key(field) for field in pk]
+                missing = [i for i, name in enumerate(names) if name not in aliases]
+                values = [aliases.get(name) for name in names]
             blobs = [_sqlite_sql.legacy_numpy_key_blob(value) for value in values]
             if all(blob is None for blob in blobs):
                 continue
+            for i in missing:
+                values[i] = self._literal_key_default(cursor, pk[i], defaults[pk[i]])
             if comparisons is None:
                 collations = {name: collation for name, _, collation in primary_key_info(cursor, table)}
                 comparisons = [f'{quoted_sql_text(name)} COLLATE {quoted_sql_text(collations[name])}'
@@ -749,46 +768,21 @@ class Table:
         ):
             raise BadArgument('batch_size must be a positive integer')
         batch_size = int(batch_size)
-        # 要求keys一致: 但并不检验
         if not list_kv:
             return
-        
+
         n = len(list_kv)
         n_batch = math.ceil(n / batch_size)
-        
-        # 使用单个连接进行整个批量操作
-        with self._get_cursor() as (cursor, conn):
-            own_transaction = not self.database.in_transaction()
-            try:
-                # 开始事务
-                if own_transaction:
-                    conn.execute('BEGIN IMMEDIATE;')
-                
-                for i in range(n_batch):
-                    start_idx = i * batch_size
-                    end_idx = min(start_idx + batch_size, n)
-                    batch_data = list_kv[start_idx:end_idx]
-                    
-                    if self.verbose >= 2:
-                        logger.info(f'Write batch_size: {i+1}/{n_batch} ..')
-                    
-                    # 在同一个连接上执行批量操作
-                    self._insert_one_batch_on_connection(
-                        cursor, conn, batch_data,
-                        replace=replace, ignore=ignore,
-                        ensure_table=ensure_table,
-                        ensure_column=ensure_column, **kwargs
-                    )
-                
-                # 连接池不能把未结束事务放回池中；外层 transaction() 存在时由外层提交。
-                if own_transaction:
-                    conn.commit()
-                    
-            except Exception as e:
-                if own_transaction:
-                    conn.rollback()
-                raise e
-
+        with self.database.transaction() as conn, self._get_cursor() as (cursor, _):
+            for i in range(n_batch):
+                start = i * batch_size
+                if self.verbose >= 2:
+                    logger.info(f'Write batch_size: {i+1}/{n_batch} ..')
+                self._insert_one_batch_on_connection(
+                    cursor, conn, list_kv[start:start + batch_size],
+                    replace=replace, ignore=ignore,
+                    ensure_table=ensure_table, ensure_column=ensure_column, **kwargs
+                )
 
     def delete(self, where: str) -> None:
         sql = f'DELETE FROM {quoted_sql_text(self._table_name)} WHERE {where}'
@@ -868,7 +862,7 @@ class Table:
                 row['name'] for row in self._index_info(item['name'])
                 if row.get('name') is not None
             ]
-            if column in index_columns:
+            if sqlite_identifier_key(column) in map(sqlite_identifier_key, index_columns):
                 to_del.append(item['name'])
 
         for index_name in to_del:
@@ -917,42 +911,30 @@ class Table:
         return self._table_name
 
     def _table_info(self, cursor: Optional[sqlite3.Cursor] = None) -> List[Dict]:
-        # [{'cid': 0, 'name': 'art_code', 'type': 'TEXT', 'notnull': 0, 'dflt_value': None, 'pk': 1}, 
-        if self._table_info_cache is None:
-            table = self.table_name
-            sql = f"PRAGMA table_info({quoted_sql_text(table)})"
-            if cursor is None:
-                with self._get_cursor() as (owned_cursor, conn):
-                    owned_cursor.execute(sql)
-                    rows = owned_cursor.fetchall()
-            else:
-                cursor.execute(sql)
-                rows = cursor.fetchall()
-            self._table_info_cache = [dict(item) for item in rows]
-        return self._table_info_cache
+        if cursor is None:
+            with self._get_cursor() as (owned_cursor, _):
+                return self._table_info(owned_cursor)
+        # 未提交 DDL 只对本连接可见，保存点回滚和原生 rollback 均不能泄露结构。
+        in_transaction = cursor.connection.in_transaction
+        if not in_transaction:
+            cached = self._table_info_cache
+            if cached is not None:
+                return cached
+        sql = f"PRAGMA table_info({quoted_sql_text(self.table_name)})"
+        infos = [dict(item) for item in cursor.execute(sql)]
+        if not in_transaction:
+            self._table_info_cache = infos
+        return infos
 
-    def default_values(
-        self,
-        cursor: Optional[sqlite3.Cursor] = None,
-    ) -> Dict[str, Any]:
-        '''
-        return default or None
-        '''
-        if self._default_values_cache is None:
-            infos = self._table_info(cursor=cursor)
-            self._default_values_cache = {
-                item['name']: self._normalize_default_value(item['dflt_value'])
-                for item in infos
-            }
-        return self._default_values_cache
-        # [{'cid': 0, 'name': 'art_code', 'type': 'TEXT', 'notnull': 0, 'dflt_value': None, 'pk': 1}, 
+    def default_values(self, cursor: Optional[sqlite3.Cursor] = None) -> Dict[str, Any]:
+        return {
+            item['name']: self._normalize_default_value(item['dflt_value'])
+            for item in self._table_info(cursor=cursor)
+        }
 
     def pk(self) -> List[str]:
-        if self._pk_cache is None:
-            infos = self._table_info()
-            infos = sorted([info for info in infos if info['pk'] > 0], key=lambda x: x['pk'])
-            self._pk_cache = [item['name'] for item in infos]
-        return self._pk_cache
+        infos = sorted((item for item in self._table_info() if item['pk']), key=lambda item: item['pk'])
+        return [item['name'] for item in infos]
 
     def column_info(self) -> Dict[str, Any]:
         _infos = self._table_info()

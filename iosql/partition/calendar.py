@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict
 import arrow
@@ -173,9 +173,9 @@ class CalendarPartition(Partition):
             return origin.shift(days=(delta_days // count) * count)
 
         origin = arrow.get(1970, 1, 1, tzinfo=self.tz)
-        seconds = int((dt.datetime - origin.datetime).total_seconds())
-        scale = 3600 if unit == 'hour' else 60
-        units = seconds // scale
+        # timedelta 整除向下取整，避免负时间在桶边界前不足一秒时进入下一桶。
+        scale = timedelta(hours=1) if unit == 'hour' else timedelta(minutes=1)
+        units = (dt.datetime - origin.datetime) // scale
         shift = {'hours' if unit == 'hour' else 'minutes': (units // count) * count}
         return origin.shift(**shift)
 

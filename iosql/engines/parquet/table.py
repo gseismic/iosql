@@ -684,21 +684,6 @@ class Table(DirectoryTable):
             row = db['data'].query(f'SELECT MIN({field}) AS low, MAX({field}) AS high FROM data', to_dict=True)[0]
             return {'min': row['low'], 'max': row['high']}
 
-    @staticmethod
-    def _serializable_stats(stats):
-        # manifest 的 stats_json 不保存二进制或非有限浮点值，禁用相应列裁剪。
-        return {
-            column: ({'min': None, 'max': None, 'complete': False} if any(
-                isinstance(value, (bytes, bytearray, memoryview))
-                or (isinstance(value, float) and not math.isfinite(value))
-                for value in (bounds.get('min'), bounds.get('max'))
-            ) else bounds)
-            for column, bounds in stats.items()
-        }
-
-    def _batch_column_stats(self, rows, table_spec):
-        return self._serializable_stats(super()._batch_column_stats(rows, table_spec))
-
     def _data_file_stat_key(self, path):
         manifest = path + '.manifest.json'
         try:
@@ -706,9 +691,6 @@ class Table(DirectoryTable):
         except FileNotFoundError:
             return super()._data_file_stat_key(path)
         return (path, info.st_mtime_ns, info.st_size)
-
-    def _data_file_column_stats(self, part_key):
-        return self._serializable_stats(super()._data_file_column_stats(part_key))
 
     def _write_segment_rows(self, segment, logical_part, part_column, rows, pk,
                             partition, replace, ignore, commit, layout, part_kwargs):

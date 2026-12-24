@@ -73,3 +73,5 @@
 | 2026-12-13 06:32 | [分区读写性能复查](PLAN-20261213-002-model-unknown-partition-performance.md) / [结果](PLAN-20261213-002-model-unknown-partition-performance-OUTCOME.md) | 已完成 | 五项改动分别提交。按 ID 去重后非浏览器 1865 通过、27 跳过，浏览器 63 项和独立大分区测试通过，已交接。 |
 | 2026-12-16 06:42 | [SQLite 多文件有序首页](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page.md) | 进行中 | 分别核对连接周转、覆盖索引与全行排序成本，保留真实文件校验。 |
 | 2026-12-16 06:57 | [SQLite 多文件有序首页](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page.md) / [结果](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page-OUTCOME.md) | 已完成（WORKTREE） | 主键非首列分区排序先核对实际首键，优先复用缓存连接。相关回归 920 通过、12 跳过，仍逐文件访问。 |
+| 2026-12-25 00:49 | [SQLite 与 mysqlite 一致性修复](PLAN-20261225-001-model-unknown-sqlite-consistency.md) | 进行中 | 按本次 Review 修复 25 项，覆盖目录表、事务、连接预算和日历分区。 |
+| 2026-12-25 01:11 | [SQLite 与 mysqlite 一致性修复](PLAN-20261225-001-model-unknown-sqlite-consistency.md) / [结果](PLAN-20261225-001-model-unknown-sqlite-consistency-OUTCOME.md) | 已完成（WORKTREE） | 25 项修复，新增 56 项回归，最终 2,000 通过、19 跳过、无失败。 |

@@ -39,7 +39,7 @@ def sqlite_partition_values(rows, field, affinity, *, reject_inexact=False):
                 stored = float(value)
                 if reject_inexact and stored != value:
                     raise BadArgument(
-                        f'推断为 REAL 时分区主键 `{field}` 的值 {value} 会丢失整数精度。'
+                        f'推断为 REAL 时主键 `{field}` 的值 {value} 会丢失整数精度。'
                         '请显式声明 INTEGER，或使用能精确保存主键的类型'
                     )
                 value = stored

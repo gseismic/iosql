@@ -126,13 +126,14 @@ def _qualified_fields_sql(fields, table_name):
                     _quote_sql_identifier(name.replace('""', '"')) for name in names)
 
 
-def build_case_subquery(case, column_types):
+def build_case_subquery(case, column_types, table_name=None):
     """Build a parameterized SQL fragment for one Case."""
     field = case.field
     op = case.op
     value = case.value['value']
     _column_type(column_types, field)
-    field_sql = _quote_sql_identifier(field)
+    qualifier = _quote_sql_identifier(table_name) + '.' if table_name else ''
+    field_sql = qualifier + _quote_sql_identifier(field)
 
     if op == 'between_and':
         if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -155,7 +156,7 @@ def build_case_subquery(case, column_types):
         if not isinstance(value, str):
             raise BadArgument('variable 类型条件值必须是字段名字符串')
         _column_type(column_types, value)
-        rhs = _quote_sql_identifier(value)
+        rhs = qualifier + _quote_sql_identifier(value)
         params = []
     else:
         rhs = '?'
@@ -172,20 +173,20 @@ def build_case_subquery(case, column_types):
     return SqlQuery(f'{field_sql} {op_sql} {rhs}', params)
 
 
-def build_and_cases_subquery(cases, column_types):
+def build_and_cases_subquery(cases, column_types, table_name=None):
     if not cases:
         return SqlQuery('', [])
 
     sqls = []
     params = []
     for case in cases:
-        item = build_case_subquery(case, column_types)
+        item = build_case_subquery(case, column_types, table_name)
         sqls.append(item.sql)
         params.extend(item.params)
     return SqlQuery(' and '.join(sqls), params)
 
 
-def build_or_cases_subquery(or_cases: Sequence[Sequence], column_types):
+def build_or_cases_subquery(or_cases: Sequence[Sequence], column_types, table_name=None):
     if not or_cases:
         return SqlQuery('', [])
 
@@ -196,7 +197,7 @@ def build_or_cases_subquery(or_cases: Sequence[Sequence], column_types):
             # 空 AND 组恒真；OR 中只要有一组恒真，整体恒真。
             # 与 select 路径“空条件=全集”保持一致，禁止静默丢弃该组
             return SqlQuery('', [])
-        item = build_and_cases_subquery(cases, column_types)
+        item = build_and_cases_subquery(cases, column_types, table_name)
         sqls.append(f'({item.sql})')
         params.extend(item.params)
     if not sqls:
@@ -221,7 +222,7 @@ def _build_select_with_where(part_table_name, field_sql, where,
 def build_select_cases_query(part_table_name, fields, cases, column_types,
                              order_by_sql=None, limit=None):
     validate_select_fields(fields, column_types)
-    where = build_and_cases_subquery(cases, column_types)
+    where = build_and_cases_subquery(cases, column_types, part_table_name)
     return _build_select_with_where(
         part_table_name,
         _qualified_fields_sql(fields, part_table_name),
@@ -234,7 +235,7 @@ def build_select_cases_query(part_table_name, fields, cases, column_types,
 def build_select_or_cases_query(part_table_name, fields, or_cases, column_types,
                                 order_by_sql=None, limit=None):
     validate_select_fields(fields, column_types)
-    where = build_or_cases_subquery(or_cases, column_types)
+    where = build_or_cases_subquery(or_cases, column_types, part_table_name)
     return _build_select_with_where(
         part_table_name,
         _qualified_fields_sql(fields, part_table_name),
@@ -249,7 +250,8 @@ def build_select_primary_keys_query(part_table_name, fields, rows, pk, column_ty
     validate_select_fields(fields, column_types)
     for field in pk:
         _column_type(column_types, field)
-    condition = ' and '.join(_quote_sql_identifier(field) + ' = ?' for field in pk)
+    qualifier = _quote_sql_identifier(part_table_name) + '.'
+    condition = ' and '.join(qualifier + _quote_sql_identifier(field) + ' = ?' for field in pk)
     where = SqlQuery(
         ' or '.join('(' + condition + ')' for _ in rows),
         [row[field] for row in rows for field in pk],
@@ -266,7 +268,7 @@ def build_select_count_query(part_table_name, predicate):
 
 def build_select_exists_query(part_table_name, cases, column_types):
     """内部存在性查询：字段为固定字面量 1，限制 1 行。"""
-    where = build_and_cases_subquery(cases, column_types)
+    where = build_and_cases_subquery(cases, column_types, part_table_name)
     return _build_select_with_where(
         part_table_name,
         '1',
@@ -334,7 +336,7 @@ def build_bucket_stats_query(part_table_name, x_col, value_cols,
             f" AND typeof({c_sql}) NOT IN ('integer','real')"
             f' THEN 1 ELSE 0 END)'
         )
-    where = build_or_cases_subquery(or_and_cases, column_types)
+    where = build_or_cases_subquery(or_and_cases, column_types, part_table_name)
     sql = f'select {", ".join(select_items)} from {part_table_name}'
     if where.sql:
         sql += f' where {where.sql}'
@@ -367,7 +369,7 @@ def build_bucket_agg_query(part_table_name, x_col, value_cols,
         c_sql = _quote_sql_identifier(col)
         select_items.append(f'SUM({c_sql})')
         select_items.append(f'COUNT({c_sql})')
-    where = build_or_cases_subquery(or_and_cases, column_types)
+    where = build_or_cases_subquery(or_and_cases, column_types, part_table_name)
     sql = f'select {", ".join(select_items)} from {part_table_name}'
     if where.sql:
         sql += f' where {where.sql} and {x_sql} IS NOT NULL'

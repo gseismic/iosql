@@ -36,6 +36,7 @@ class _ProcessConnectionBudget:
         # 非 mysqlite 池的外部 SQLite 连接（例如有序跨分区 raw 读连接）。
         # value=(声明的进程上限, 预留数量)，预留期间计入同一进程预算。
         self._external_reservations = {}
+        self._leases = {}
         self._in_use = 0
         self._pid = os.getpid()
         if hasattr(os, 'register_at_fork'):
@@ -56,6 +57,7 @@ class _ProcessConnectionBudget:
         pools = list(self._pools.keys())
         self._condition = threading.Condition()
         self._external_reservations = {}
+        self._leases = {}
         self._in_use = 0
         self._pid = current_pid
         for pool in pools:
@@ -82,22 +84,21 @@ class _ProcessConnectionBudget:
         - 全部空闲时取所有池声明上限的最大值：空闲的保守临时池不应永久压缩
           全局预算（旧实现恒取 min()，一个临时小池会拖垮整个进程）。
         """
-        pools = self._pool_items()
-        limits = [
-            limit
-            for pool, limit in pools
-            if pool is requester or pool._checked_out > 0
-        ]
-        limits.extend(
-            limit
-            for limit, _ in self._external_reservations.values()
-        )
+        # 租约覆盖从准入（包括建连期间）到归还的整个区间。
+        # 日常借用只看活跃租约，避免为每条 SQL 遍历所有空闲文件池。
+        limits = [limit for _, limit in self._leases.values()]
+        limits.extend(limit for limit, _ in self._external_reservations.values())
+        if requester is not None:
+            limits.append(requester._max_process_connections)
         if external_limit is not None:
             limits.append(int(external_limit))
         if limits:
             return min(limits)
-        all_limits = [limit for _, limit in pools]
-        return max(all_limits) if all_limits else _DEFAULT_MAX_PROCESS_CONNECTIONS
+        pools = self._pool_items()
+        active = [limit for pool, limit in pools if pool._checked_out > 0]
+        if active:
+            return min(active)
+        return max((limit for _, limit in pools), default=_DEFAULT_MAX_PROCESS_CONNECTIONS)
 
     def _pool_items(self):
         """先复制底层弱引用映射，再解引用；GC/析构注销不会修改正在遍历的字典。"""
@@ -118,8 +119,10 @@ class _ProcessConnectionBudget:
             self._pools[pool] = pool._max_process_connections
             self._condition.notify_all()
 
-    def acquire(self, requester) -> None:
+    def acquire(self, requester, token):
+        """统一准入。返回已占配额的空闲连接，或为新连接预留配额并返回 None。"""
         self._ensure_current_process()
+        owner = threading.get_ident()
         while True:
             deadline = getattr(_query_deadline, 'value', None)
             if deadline is not None and time.monotonic() >= deadline:
@@ -128,31 +131,52 @@ class _ProcessConnectionBudget:
                 if requester._closed:
                     raise RuntimeError('connection pool is closed')
                 limit = self._effective_limit_locked(requester)
-                if self._in_use < limit:
-                    self._in_use += 1
-                    return
-                pools = [pool for pool, _ in self._pool_items()]
+                if self._in_use <= limit:
+                    try:
+                        conn = requester._available.get_nowait()
+                    except queue.Empty:
+                        if requester._created_connections >= requester._max_connections:
+                            self._wait_locked(deadline)
+                            continue
+                        if self._in_use < limit:
+                            self._in_use += 1
+                            self._leases[token] = (owner, requester._max_process_connections)
+                            return None
+                    else:
+                        self._leases[token] = (owner, requester._max_process_connections)
+                        return conn
+                # 预算下降时也可以回收本池多余空闲连接。关闭操作不持有预算锁。
+                pools = [pool for pool, _ in self._pool_items() if pool is not requester]
+                if self._in_use > limit:
+                    pools.append(requester)
 
-            reclaimed = False
-            for pool in pools:
-                if pool is requester:
-                    continue
-                if pool._close_one_idle_connection_for_budget():
-                    reclaimed = True
-                    break
-            if reclaimed:
+            if any(pool._close_one_idle_connection_for_budget() for pool in pools):
                 continue
 
             with self._condition:
                 limit = self._effective_limit_locked(requester)
-                if self._external_reservations and self._in_use >= limit:
-                    # 流在消费者返回前不会释放预留；继续等待可能永久自锁。
+                if self._in_use < limit or (self._in_use == limit and not requester._available.empty()):
+                    continue
+                if self._external_reservations:
                     raise IosqlBadArgument(
                         '连接配额被流式查询占满；请先关闭读取流，'
                         '或提高 max_process_connections'
                     )
-                remaining = max(0, deadline - time.monotonic()) if deadline is not None else 0.1
-                self._condition.wait(timeout=min(0.1, remaining))
+                held = [cap for thread, cap in self._leases.values() if thread == owner]
+                if held and len(held) >= min(requester._max_process_connections, min(held)):
+                    raise IosqlBadArgument(
+                        '当前线程已持有全部可用连接，请先归还其他连接或提高 max_process_connections'
+                    )
+                self._wait_locked(deadline)
+
+    def _wait_locked(self, deadline):
+        remaining = max(0, deadline - time.monotonic()) if deadline is not None else 0.1
+        self._condition.wait(timeout=min(0.1, remaining))
+
+    def end_lease(self, token):
+        with self._condition:
+            self._leases.pop(token, None)
+            self._condition.notify_all()
 
     def release(self) -> None:
         self._ensure_current_process()
@@ -269,6 +293,12 @@ class DatabaseConnectionPool:
             raise ValueError('max_connections must be positive')
         if int(max_process_connections) <= 0:
             raise ValueError('max_process_connections must be positive')
+        if hasattr(sqlite3, 'LEGACY_TRANSACTION_CONTROL'):
+            mode = kwargs.setdefault('autocommit', sqlite3.LEGACY_TRANSACTION_CONTROL)
+            if mode != sqlite3.LEGACY_TRANSACTION_CONTROL:
+                raise BadArgument('mysqlite 只支持 autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL')
+        elif 'autocommit' in kwargs:
+            raise BadArgument('当前 Python 版本不支持 sqlite3 autocommit 参数')
         # 内存 URI 的连接共享范围和生命周期依赖 URI/cache 配置，不纳入连接池契约。
         db_file_text = str(db_file)
         is_memory_uri = False
@@ -328,7 +358,6 @@ class DatabaseConnectionPool:
         return value if value else None
 
     def _create_connection(self) -> sqlite3.Connection:
-        _PROCESS_CONNECTION_BUDGET.acquire(self)
         conn_kwargs = {'timeout': 30.0}
         conn_kwargs.update(self._conn_kwargs)
         conn_kwargs.setdefault('check_same_thread', False)
@@ -353,13 +382,12 @@ class DatabaseConnectionPool:
                 self._connections[id(conn)] = conn
                 self._connection_pragma_values[id(conn)] = applied
             return conn
-        except Exception:
+        except BaseException:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-            _PROCESS_CONNECTION_BUDGET.release()
             raise
 
     def _is_connection_alive(self, conn: sqlite3.Connection) -> bool:
@@ -393,17 +421,25 @@ class DatabaseConnectionPool:
                 self._created_connections -= 1
 
     def _new_connection_if_allowed(self) -> Optional[sqlite3.Connection]:
-        with self._lock:
-            if self._closed:
-                raise RuntimeError('connection pool is closed')
-            if self._created_connections >= self._max_connections:
-                return None
-            self._created_connections += 1
+        # 进程配额已经预留，竞争本池最后一个名额失败也必须归还配额。
+        reserved = False
         try:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError('connection pool is closed')
+                if self._created_connections >= self._max_connections:
+                    return None
+                self._created_connections += 1
+                reserved = True
             return self._create_connection()
-        except Exception:
-            self._decrement_created()
+        except BaseException:
+            if reserved:
+                self._decrement_created()
+                reserved = False
             raise
+        finally:
+            if not reserved:
+                _PROCESS_CONNECTION_BUDGET.release()
 
     def _ensure_same_process(self) -> bool:
         """fork 检测：pid 变化说明连接是从父进程继承的，必须整体重建。
@@ -480,26 +516,14 @@ class DatabaseConnectionPool:
                 # PRAGMA 失败沿用创建连接和空闲连接路径的 best-effort 语义。
                 pass
 
-    def _checkout_connection(self) -> sqlite3.Connection:
+    def _checkout_connection(self, token) -> sqlite3.Connection:
         while True:
-            deadline = getattr(_query_deadline, 'value', None)
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError('等待文件连接超过 timeout_ms')
-            self._ensure_same_process()
-            with self._lock:
-                if self._closed:
-                    raise RuntimeError('connection pool is closed')
-
-            try:
-                conn = self._available.get_nowait()
-            except queue.Empty:
+            conn = _PROCESS_CONNECTION_BUDGET.acquire(self, token)
+            if conn is None:
                 conn = self._new_connection_if_allowed()
                 if conn is None:
-                    try:
-                        remaining = max(0, deadline - time.monotonic()) if deadline is not None else 0.1
-                        conn = self._available.get(timeout=min(0.1, remaining))
-                    except queue.Empty:
-                        continue
+                    _PROCESS_CONNECTION_BUDGET.end_lease(token)
+                    continue
 
             if self._is_connection_alive(conn):
                 should_close = False
@@ -515,6 +539,7 @@ class DatabaseConnectionPool:
                 return conn
 
             self._close_connection(conn)
+            _PROCESS_CONNECTION_BUDGET.end_lease(token)
 
     def _return_connection(self, conn: sqlite3.Connection) -> None:
         self._ensure_same_process()
@@ -593,15 +618,19 @@ class DatabaseConnectionPool:
                 lease['depth'] -= 1
             return
 
-        conn = self._checkout_connection()
-        lease = {'conn': conn, 'depth': 1}
-        self._lease_local.lease = lease
+        token = object()
         try:
-            yield conn
+            conn = self._checkout_connection(token)
+            lease = {'conn': conn, 'depth': 1}
+            self._lease_local.lease = lease
+            try:
+                yield conn
+            finally:
+                lease['depth'] -= 1
+                self._lease_local.lease = None
+                self._return_connection(conn)
         finally:
-            lease['depth'] -= 1
-            self._lease_local.lease = None
-            self._return_connection(conn)
+            _PROCESS_CONNECTION_BUDGET.end_lease(token)
 
     def force_close_all_connections(self):
         self._ensure_same_process()

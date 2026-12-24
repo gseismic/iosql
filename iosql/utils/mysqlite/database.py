@@ -268,6 +268,8 @@ class Database(object):
         conn = getattr(self._local, 'transaction_conn', None)
         if conn is None:
             raise DatabaseError('commit requires an active transaction() context')
+        if self._local.savepoint_depth:
+            raise DatabaseError('嵌套事务不能提交外层事务，请正常退出 transaction()')
         conn.commit()
 
     def rollback(self) -> None:
@@ -276,34 +278,70 @@ class Database(object):
         conn = getattr(self._local, 'transaction_conn', None)
         if conn is None:
             raise DatabaseError('rollback requires an active transaction() context')
-        conn.rollback()
+        depth = self._local.savepoint_depth
+        if depth:
+            conn.execute(f'ROLLBACK TO mysqlite_{depth}')
+        else:
+            conn.rollback()
+
+    def _schema_changed(self, changed_table):
+        if self.in_transaction():
+            self._local.changed_tables.add(changed_table)
 
     @contextmanager
     def transaction(self, immediate: bool = True):
-        """在同一个连接上执行一组操作，退出时自动提交或回滚"""
+        """外层拥有事务，内层用保存点隔离异常。只清理由本层成功开启的事务。"""
         self._ensure_open()
-        if getattr(self._local, 'transaction_conn', None) is not None:
-            yield self._local.transaction_conn
+        transaction_pid = os.getpid()
+        conn = getattr(self._local, 'transaction_conn', None)
+        if conn is not None:
+            if not conn.in_transaction:
+                raise DatabaseError('外层事务已结束，请先退出 transaction()')
+            depth = self._local.savepoint_depth + 1
+            name = f'mysqlite_{depth}'
+            conn.execute(f'SAVEPOINT {name}')
+            self._local.savepoint_depth = depth
+            try:
+                yield conn
+            except BaseException:
+                if os.getpid() == transaction_pid and conn.in_transaction:
+                    conn.execute(f'ROLLBACK TO {name}')
+                raise
+            finally:
+                if os.getpid() == transaction_pid:
+                    self._local.savepoint_depth -= 1
+                    if conn.in_transaction:
+                        conn.execute(f'RELEASE {name}')
+                else:
+                    self._ensure_current_process()
             return
 
         self._ensure_db_dir()
-        transaction_pid = os.getpid()
         with self._pool.get_connection() as conn:
+            if conn.in_transaction:
+                raise DatabaseError('连接已有原生事务，请先由调用者提交或回滚')
+            conn.execute('BEGIN IMMEDIATE;' if immediate else 'BEGIN;')
             self._local.transaction_conn = conn
+            self._local.savepoint_depth = 0
+            self._local.changed_tables = set()
             try:
-                conn.execute('BEGIN IMMEDIATE;' if immediate else 'BEGIN;')
                 yield conn
                 # fork 后该连接属于父进程租约，不能在子进程提交它。
                 if os.getpid() == transaction_pid:
                     conn.commit()
-            except Exception:
-                if os.getpid() == transaction_pid:
+            except BaseException:
+                if os.getpid() == transaction_pid and conn.in_transaction:
                     conn.rollback()
                 raise
             finally:
                 if os.getpid() != transaction_pid:
                     self._ensure_current_process()
                 self._local.transaction_conn = None
+                if os.getpid() == transaction_pid:
+                    # 其他线程可能在 DDL 提交前用旧结构重新填充缓存。
+                    for changed in self._local.changed_tables:
+                        changed.invalidate_cache()
+                    del self._local.changed_tables
 
     def close(self) -> None:
         """关闭数据库连接池并标记实例为已关闭"""
@@ -498,21 +536,9 @@ class Database(object):
                      option: str = 'ASC', ignore_if_exists: bool = True) -> None:
         """在表字段上创建索引"""
         self._ensure_open()
-        if ignore_if_exists:
-            base_sql = 'CREATE INDEX IF NOT EXISTS'
-        else:
-            base_sql = 'CREATE INDEX'
-
-        index_name = f'{table_name}_{field}_index'
-        sql = (
-            f'{base_sql} {quoted_sql_text(index_name)} '
-            f'ON {quoted_sql_text(table_name)} ({quoted_sql_text(field)} {option})'
-        )
-        
-        if self.verbose >= 1:
-            logger.info(f'创建索引: {sql}')
-        
+        if not self.auto_commit and not self.in_transaction():
+            raise DatabaseError('auto_commit=False 时请使用 db.transaction() 创建索引')
         try:
-            self.execute(sql)
-        except DatabaseError as e:
-            raise DatabaseError(f"Failed to create index {index_name}: {e}") from e
+            self[table_name].create_index(field, order=option, exist_ok=ignore_if_exists)
+        except sqlite3.Error as exc:
+            raise DatabaseError(f'Failed to create index on {table_name}.{field}: {exc}') from exc
