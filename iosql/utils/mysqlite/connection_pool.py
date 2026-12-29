@@ -136,7 +136,7 @@ class _ProcessConnectionBudget:
                         conn = requester._available.get_nowait()
                     except queue.Empty:
                         if requester._created_connections >= requester._max_connections:
-                            self._wait_locked(deadline)
+                            self._wait_locked(deadline, owner)
                             continue
                         if self._in_use < limit:
                             self._in_use += 1
@@ -162,14 +162,15 @@ class _ProcessConnectionBudget:
                         '连接配额被流式查询占满；请先关闭读取流，'
                         '或提高 max_process_connections'
                     )
-                held = [cap for thread, cap in self._leases.values() if thread == owner]
-                if held and len(held) >= min(requester._max_process_connections, min(held)):
-                    raise IosqlBadArgument(
-                        '当前线程已持有全部可用连接，请先归还其他连接或提高 max_process_connections'
-                    )
-                self._wait_locked(deadline)
+                self._wait_locked(deadline, owner)
 
-    def _wait_locked(self, deadline):
+    def _wait_locked(self, deadline, owner):
+        # 同池重入在 get_connection 中已经复用。跨池嵌套只允许立即借到，
+        # 否则两个持有租约的线程可能分别等待对方释放文件连接或进程额度。
+        if any(thread == owner for thread, _ in self._leases.values()):
+            raise IosqlBadArgument(
+                '跨池借用连接不能持有租约等待，请先归还连接或调整 max_connections 和 max_process_connections'
+            )
         remaining = max(0, deadline - time.monotonic()) if deadline is not None else 0.1
         self._condition.wait(timeout=min(0.1, remaining))
 

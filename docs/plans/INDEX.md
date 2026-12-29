@@ -75,3 +75,5 @@
 | 2026-12-16 06:57 | [SQLite 多文件有序首页](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page.md) / [结果](PLAN-20261216-001-model-unknown-sqlite-ordered-first-page-OUTCOME.md) | 已完成（WORKTREE） | 主键非首列分区排序先核对实际首键，优先复用缓存连接。相关回归 920 通过、12 跳过，仍逐文件访问。 |
 | 2026-12-25 00:49 | [SQLite 与 mysqlite 一致性修复](PLAN-20261225-001-model-unknown-sqlite-consistency.md) | 进行中 | 按本次 Review 修复 25 项，覆盖目录表、事务、连接预算和日历分区。 |
 | 2026-12-25 01:11 | [SQLite 与 mysqlite 一致性修复](PLAN-20261225-001-model-unknown-sqlite-consistency.md) / [结果](PLAN-20261225-001-model-unknown-sqlite-consistency-OUTCOME.md) | 已完成（WORKTREE） | 25 项修复，新增 56 项回归，最终 2,000 通过、19 跳过、无失败。 |
+| 2026-12-25 02:20 | [SQLite 复审修复](PLAN-20261225-002-model-unknown-sqlite-review.md) | 进行中 | 覆盖复审 13 项，含共享日历路由、分段统计与 mysqlite 事务和并发。 |
+| 2026-12-25 02:35 | [SQLite 复审修复](PLAN-20261225-002-model-unknown-sqlite-review.md) / [结果](PLAN-20261225-002-model-unknown-sqlite-review-OUTCOME.md) | 已完成（WORKTREE） | 13 项修复，新增 48 项回归。各轮去重共 2048 通过、19 跳过、无失败。 |

@@ -101,6 +101,8 @@ def sql_literal(value: Any) -> str:
 
 
 def _quote_columns(columns: List[str]) -> List[str]:
+    if len({sqlite_identifier_key(str(column)) for column in columns}) != len(columns):
+        raise DuplicateColumn('重复指定 SQLite 列名（ASCII 大小写等价）')
     return [quoted_sql_text(str(column)) for column in columns]
 
 

@@ -233,8 +233,9 @@ class Database(object):
 
     def in_transaction(self) -> bool:
         self._ensure_current_process()
-        return getattr(self._local, 'transaction_conn', None) is not None
-    
+        conn = getattr(self._local, 'transaction_conn', None)
+        return (conn is not None and conn.in_transaction
+                and not self._local.aborted and not self._local.finished)
 
     def execute(self, sql: str) -> None:
         """执行SQL语句，包含适当的错误处理。
@@ -253,14 +254,34 @@ class Database(object):
 
         with self.get_connection() as conn:
             try:
-                conn.execute(sql)
-                if self.auto_commit and not self.in_transaction():
-                    conn.commit()
+                with self._statement(conn):
+                    conn.execute(sql)
             except sqlite3.Error as e:
                 logger.error(f"SQL execution failed: {sql}")
-                if not self.in_transaction():
-                    conn.rollback()
                 raise DatabaseError(f"SQL execution failed: {e}") from e
+
+    def _require_live_transaction(self, conn):
+        if self._local.aborted or self._local.finished or not conn.in_transaction:
+            raise DatabaseError('事务已结束或被 SQLite 整体回滚，请退出 transaction() 后重试')
+
+    @contextmanager
+    def _statement(self, conn):
+        """只有本语句新开的事务才由本语句提交或回滚。"""
+        # SQLite 已回滚时线程仍在 transaction() 中，不能把后续语句当作独立写入。
+        managed = getattr(self._local, 'transaction_conn', None) is conn
+        if managed:
+            self._require_live_transaction(conn)
+        owned = not managed and not conn.in_transaction
+        try:
+            yield
+            if owned:
+                conn.commit()
+        except BaseException:
+            if owned and conn.in_transaction:
+                conn.rollback()
+            elif managed and not conn.in_transaction:
+                self._local.aborted = True
+            raise
 
     def commit(self) -> None:
         """提交当前 transaction() 上下文中的事务"""
@@ -268,9 +289,11 @@ class Database(object):
         conn = getattr(self._local, 'transaction_conn', None)
         if conn is None:
             raise DatabaseError('commit requires an active transaction() context')
+        self._require_live_transaction(conn)
         if self._local.savepoint_depth:
             raise DatabaseError('嵌套事务不能提交外层事务，请正常退出 transaction()')
         conn.commit()
+        self._local.finished = True
 
     def rollback(self) -> None:
         """回滚当前 transaction() 上下文中的事务"""
@@ -278,11 +301,13 @@ class Database(object):
         conn = getattr(self._local, 'transaction_conn', None)
         if conn is None:
             raise DatabaseError('rollback requires an active transaction() context')
+        self._require_live_transaction(conn)
         depth = self._local.savepoint_depth
         if depth:
             conn.execute(f'ROLLBACK TO mysqlite_{depth}')
         else:
             conn.rollback()
+            self._local.finished = True
 
     def _schema_changed(self, changed_table):
         if self.in_transaction():
@@ -295,8 +320,7 @@ class Database(object):
         transaction_pid = os.getpid()
         conn = getattr(self._local, 'transaction_conn', None)
         if conn is not None:
-            if not conn.in_transaction:
-                raise DatabaseError('外层事务已结束，请先退出 transaction()')
+            self._require_live_transaction(conn)
             depth = self._local.savepoint_depth + 1
             name = f'mysqlite_{depth}'
             conn.execute(f'SAVEPOINT {name}')
@@ -310,7 +334,10 @@ class Database(object):
             finally:
                 if os.getpid() == transaction_pid:
                     self._local.savepoint_depth -= 1
-                    if conn.in_transaction:
+                    if not conn.in_transaction:
+                        # ON CONFLICT ROLLBACK 会连外层事务和全部保存点一起撤销。
+                        self._local.aborted = True
+                    elif not self._local.aborted:
                         conn.execute(f'RELEASE {name}')
                 else:
                     self._ensure_current_process()
@@ -323,11 +350,13 @@ class Database(object):
             conn.execute('BEGIN IMMEDIATE;' if immediate else 'BEGIN;')
             self._local.transaction_conn = conn
             self._local.savepoint_depth = 0
+            self._local.aborted = self._local.finished = False
             self._local.changed_tables = set()
             try:
                 yield conn
                 # fork 后该连接属于父进程租约，不能在子进程提交它。
-                if os.getpid() == transaction_pid:
+                if os.getpid() == transaction_pid and not self._local.finished:
+                    self._require_live_transaction(conn)
                     conn.commit()
             except BaseException:
                 if os.getpid() == transaction_pid and conn.in_transaction:
@@ -341,7 +370,7 @@ class Database(object):
                     # 其他线程可能在 DDL 提交前用旧结构重新填充缓存。
                     for changed in self._local.changed_tables:
                         changed.invalidate_cache()
-                    del self._local.changed_tables
+                    del self._local.changed_tables, self._local.aborted, self._local.finished
 
     def close(self) -> None:
         """关闭数据库连接池并标记实例为已关闭"""

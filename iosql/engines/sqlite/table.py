@@ -77,6 +77,7 @@ from ...utils.mysqlite.sql import (
     suggest_data_columns,
 )
 from ...utils.sqlite_partition import (
+    needs_integer_affinity,
     sqlite_partition_column,
     sqlite_partition_keys,
     sqlite_partition_values,
@@ -139,7 +140,7 @@ _SQLITE_TYPE_ALIASES = {
 
 _IOSQL_METADATA_TABLE_NAME = "_iosql_metadata"
 _METADATA_UNSET = object()
-_SQLITE_PARTITION_ROUTING = "sqlite_partition_routing"
+_ROWID_ALIASES = frozenset(('rowid', '_rowid_', 'oid'))
 
 
 def _canon_sqlite_type(type_):
@@ -383,6 +384,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
     """
 
     _storage_engine = 'sqlite'
+    _partition_routing_key = 'sqlite_partition_routing'
     _data_suffix = '.sqlite3'
 
     def __init__(self, *args, **kwargs):
@@ -1283,11 +1285,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
         contract = self.spec()
         if contract:
-            if contract.schema_policy == 'strict':
-                allowed = set(contract.columns)
-                unknown = {field for row in data for field in row if field not in allowed}
-                if unknown:
-                    raise SchemaConflict(f'严格 schema 禁止新增列: {sorted(unknown)}')
+            self._ensure_strict_columns(data, contract)
             pk = self._contract_write_key(pk, contract)
             partition = (self._resolve_date_key_partition(partition, contract)
                          if partition is not None else contract.to_partition())
@@ -1363,6 +1361,13 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     f'PrimaryKeyCanNotChange: supplied pk={supplied}, table {expected}'
                 )
         return expected
+
+    @staticmethod
+    def _ensure_strict_columns(rows, contract):
+        if contract and contract.schema_policy == 'strict':
+            unknown = {field for row in rows for field in row if field not in contract.columns}
+            if unknown:
+                raise SchemaConflict(f'严格 schema 禁止新增列: {sorted(unknown)}')
 
     def _ensure_pk_present(self, rows, pk, *, allow_null=False):
         """契约写入要求提供非空标识，避免 SQLite 自动分配 INTEGER 主键。"""
@@ -1563,6 +1568,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
             if not spec.segment:
                 raise BadArgument('compact requires Segment.rows')
 
+            self._ensure_segment_boundary_types(spec)
             target_rows = self._compact_target_rows(spec, target_rows)
             partitions = self._compact_partitions(partition)
             result = CompactResult(table=self._table_name, partitions=list(partitions))
@@ -1830,6 +1836,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         if any(ref.segment_id < 0 for ref in refs):
             raise BadArgument('compact does not support legacy non-segment files')
 
+        self._check_ref_aliases(refs)
         rows = self._compact_sorted_rows(refs, spec)
         chunks = self._compact_row_chunks(
             rows,
@@ -2102,6 +2109,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
             )
             return
 
+        try:
+            self._check_ref_aliases([ref])
+        except SchemaConflict as exc:
+            self._add_segment_issue(result, ref, 'missing_alias_column', str(exc))
+            return
         self._validate_segment_row_count(ref, result)
         self._validate_segment_time_bounds(ref, result)
         self._validate_segment_session_bounds(ref, result)
@@ -2278,6 +2290,27 @@ class Table(TimeseriesQueryMixin, BaseTable):
         base = os.path.realpath(self.table_part_path)
         real = os.path.realpath(path)
         return real.startswith(base + os.sep)
+
+    @staticmethod
+    def _check_physical_aliases(data, aliases):
+        # SQLite 即使加上表限定仍会把缺失的 rowid、oid 和 _rowid_ 解析为隐藏键。
+        actual = {sqlite_identifier_key(row[1]) for row in data.query('PRAGMA table_xinfo(data)')}
+        if actual and not aliases.issubset(actual):
+            raise SchemaConflict(f'data 缺少业务列 {sorted(aliases - actual)}，不能使用隐式 rowid')
+
+    def _declared_aliases(self, meta):
+        if self._storage_engine != 'sqlite' or not meta:
+            return set()
+        return _ROWID_ALIASES.intersection(map(sqlite_identifier_key, meta['column_info']))
+
+    def _check_ref_aliases(self, refs):
+        if not refs or self._storage_engine != 'sqlite':
+            return
+        aliases = self._declared_aliases(self.get_table_meta())
+        if aliases:
+            for ref in refs:
+                with self._select_data(ref) as data:
+                    self._check_physical_aliases(data, aliases)
 
     def _ensure_ref_file_present(self, ref):
         """读路径前置校验：manifest 引用但文件缺失时立即报错，不隐式建空文件。"""
@@ -2670,6 +2703,10 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 stats = {}
         if not isinstance(stats, dict):
             stats = {}
+        if self._storage_engine == 'sqlite':
+            for bounds in stats.values():
+                if isinstance(bounds, dict):
+                    bounds.setdefault('complete', False)
         state = row.get('state')
         if state is None:
             state = 'sealed' if self._bool_value(row.get('sealed')) else 'active'
@@ -2752,6 +2789,21 @@ class Table(TimeseriesQueryMixin, BaseTable):
         except NoSuchTable:
             return None
         return rows[0].get('created_at') if rows else None
+
+    def _ensure_segment_boundary_types(self, spec):
+        if not spec or not spec.segment or not (spec.time or spec.session_column):
+            return
+        # 在修改物理文件之前拒绝会隐式转换边界的清单，不在写入中途修改元数据表结构。
+        table = self.table_meta_db[_TABLE_SEGMENT_TABLE_NAME]
+        types = {row[1]: row[2].upper()
+                 for row in table.query(f'PRAGMA table_info({_TABLE_SEGMENT_TABLE_NAME})')}
+        if not types:
+            return
+        for prefix, field in (('time', spec.time), ('session', spec.session_column)):
+            if field:
+                for name in (f'{prefix}_min', f'{prefix}_max'):
+                    if types.get(name) != 'BLOB':
+                        raise SchemaConflict(f'分段清单 {name} 必须为 BLOB，请使用新表')
 
     def _upsert_segment_info(self, info):
         if getattr(self._mutation_lock_state, 'defer_segment_manifest', False):
@@ -2892,6 +2944,29 @@ class Table(TimeseriesQueryMixin, BaseTable):
             for column, bounds in stats.items()
         }
 
+    def _read_column_bounds(self, data, columns):
+        """每列占两个投影，分批查询，避免宽表超过 SQLite 结果列数上限。"""
+        stats = {}
+        for start in range(0, len(columns), 256):
+            batch = columns[start:start + 256]
+            projections = []
+            for column in batch:
+                field = 'data.' + self._quote_identifier(column)
+                projections.extend((f'MIN({field})', f'MAX({field})'))
+            try:
+                values = data.query(f"SELECT {', '.join(projections)} FROM data")[0]
+            except NoSuchTable:
+                raise
+            except sqlite3.OperationalError as exc:
+                # 文件写入可能已经提交。统计无法完成时不能留下仍可用于裁剪的旧范围。
+                logger.warning(f'无法计算分段统计，已禁用该批列的裁剪: {exc}')
+                for column in batch:
+                    stats[column] = {'min': None, 'max': None, 'complete': False}
+                continue
+            for i, column in enumerate(batch):
+                stats[column] = {'min': values[2 * i], 'max': values[2 * i + 1]}
+        return self._serializable_stats(stats)
+
     def _data_file_column_stats(self, part_key):
         """按 segment 数据文件缓存列 MIN/MAX 统计（键含 mtime+size，
         任何写入都会改变键从而自动失效）。有 where 的重复查询不再
@@ -2919,32 +2994,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 return copy.deepcopy(self._column_stats_cache[cache_key])
             type(self)._column_stats_cache_misses += 1
 
-        projections = []
-        for column in columns:
-            field = self._quote_identifier(column)
-            alias_min = self._quote_identifier(f'{column}__min')
-            alias_max = self._quote_identifier(f'{column}__max')
-            projections.append(f'MIN({field}) as {alias_min}')
-            projections.append(f'MAX({field}) as {alias_max}')
         with self._part_db(part_dbfile, auto_commit=False) as db:
             try:
-                rows = db[_PART_DATA_TABLE_NAME].query(
-                    f"select {', '.join(projections)} from {_PART_DATA_TABLE_NAME};",
-                    to_dict=True,
-                )
+                stats = self._read_column_bounds(db[_PART_DATA_TABLE_NAME], columns)
             except NoSuchTable:
                 return {}
-        if not rows:
-            return {}
-
-        row = rows[0]
-        stats = {}
-        for column in columns:
-            stats[column] = {
-                'min': row.get(f'{column}__min'),
-                'max': row.get(f'{column}__max'),
-            }
-        stats = self._serializable_stats(stats)
         final_key = _stat_key()
         if cache_key is not None and final_key == cache_key:
             with self._column_stats_cache_lock:
@@ -2961,6 +3015,9 @@ class Table(TimeseriesQueryMixin, BaseTable):
         time_min, time_max = self._data_file_time_range(part_key)
         session_min, session_max = self._data_file_session_range(part_key)
         stats = self._data_file_column_stats(part_key)
+        if self._storage_engine == 'sqlite':
+            for bounds in stats.values():
+                bounds.setdefault('complete', True)
         existing = self._segment_info(logical_part, segment_id)
         sealed = (
             bool(existing and existing.sealed)
@@ -3091,17 +3148,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
             data = db[_PART_DATA_TABLE_NAME]
             defaults = [item[1] for item in data.query('PRAGMA table_info(data)')
                         if item[1] in uncertain and item[4] is not None]
-            if not defaults:
-                return
-            projections = []
-            for column in defaults:
-                field = 'data.' + self._quote_identifier(column)
-                projections.extend((f'MIN({field})', f'MAX({field})'))
-            bounds = data.query(f"SELECT {', '.join(projections)} FROM data")[0]
-            stats.update(self._serializable_stats({
-                column: {'min': bounds[2 * i], 'max': bounds[2 * i + 1], 'complete': True}
-                for i, column in enumerate(defaults)
-            }))
+            stats.update(self._read_column_bounds(data, defaults))
 
     def _increment_segment_info(self, segment, rows, layout, table_spec):
         stats = self._merge_column_stats(
@@ -3111,6 +3158,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
         if self._storage_engine == 'sqlite':
             self._include_default_bounds(segment, rows, stats)
+            for bounds in stats.values():
+                bounds.setdefault('complete', True)
         time_min = segment.time_min
         time_max = segment.time_max
         if table_spec.time:
@@ -3344,16 +3393,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
         type_ = column.get('type') or (table_spec.columns.get(field) if table_spec else None)
         if not self._case_can_use_bounds(case, type_):
             return
-        has_default = column.get('default') is not None or 'DEFAULT' in str(type_).upper()
-        key = sqlite_identifier_key(field)
         for info in refs:
-            stats = info.stats or {}
-            if self._storage_engine == 'sqlite':
-                # 旧版会将同一物理列的 v 和 V 分开计数。
-                if any(name != field and sqlite_identifier_key(name) == key for name in stats):
-                    continue
-                # 未标注完整性的旧 DEFAULT 边界可能只含显式输入。
-                if has_default and stats.get(field, {}).get('complete') is not True:
+            # 未证明完整的范围可能只统计了某种列名拼写，或漏掉 DEFAULT 生成的值。
+            # 配置 stats_columns 时清单里未必有第二种拼写，不能靠重名推断。
+            if self._storage_engine == 'sqlite' and info.segment_id >= 0:
+                bounds = (info.stats or {}).get(field) or {}
+                if bounds.get('complete') is not True:
                     continue
             yield info, type_
 
@@ -3516,14 +3561,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
         # 分区边界已用于裁剪；普通查询不再为 legacy 文件临时计算列范围和行数。
         # row segment 的既有 manifest 统计仍可使用，完整 where 始终下推 SQL。
         refs = self._physical_part_refs(need_parts, lightweight=True)
-        if not cases or skip_segment_stats:
-            return refs
-
-        excluded = self._excluded_segments_by_cases(refs, cases)
-        return [
-            ref for ref in refs
-            if self._segment_lookup_key(ref) not in excluded
-        ]
+        if cases and not skip_segment_stats:
+            excluded = self._excluded_segments_by_cases(refs, cases)
+            refs = [ref for ref in refs if self._segment_lookup_key(ref) not in excluded]
+        self._check_ref_aliases(refs)
+        return refs
 
     def select_all(self, fields='*', where=None, limit=None, to_dict=False, **kwargs):
         warnings.warn(
@@ -4329,12 +4371,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
             meta = self.get_table_meta()
             info = ((meta or {}).get('column_info') or {}).get(field)
             affinity = None
-            legacy = False
             if info is not None and self._storage_engine == 'sqlite':
                 _, affinity, _ = sqlite_partition_column(
                     [], field, meta['column_info'], meta['pk'],
                 )
-                legacy = self._legacy_partition_routing(partition, affinity, meta)
+            legacy = self._legacy_partition_routing(partition, affinity, meta)
             # 历史落盘位置或 SQL 的类型转换可能超出由原值推导的边界。
             declaration = info.get('type') if info is not None else None
             cases = [case for case in cases if case.field != field
@@ -4885,6 +4926,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         self._reject_cross_partition_replace(runtime_partition, pk)
         meta = self.get_table_meta()
         self._ensure_write_partition_compatible(runtime_partition, spec, meta=meta)
+        self._ensure_strict_columns(kv_list, spec)
         if self._storage_engine == 'sqlite':
             kv_list = self._prepare_sqlite_rows(kv_list, pk, spec, meta, kwargs)
         # 只读取输入主键对应的行，避免一个键的修改物化并重写整张表。
@@ -4930,6 +4972,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 refs.append(ref)
             if not refs:
                 continue
+            self._check_ref_aliases(refs)
             for start in range(0, len(group), 100):
                 keys = self._storage_key_rows(group[start:start + 100], pk, rules)
                 query = build_select_primary_keys_query('data', '*', keys, pk, spec.columns)
@@ -4999,6 +5042,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         total_deleted = 0
         spec = self.spec()
         layout = spec.physical_layout if spec else PhysicalLayout()
+        self._ensure_segment_boundary_types(spec)
         count_query = build_select_count_query(_PART_DATA_TABLE_NAME, predicate)
         delete_query = build_delete_query(_PART_DATA_TABLE_NAME, predicate)
 
@@ -5043,9 +5087,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 pk = self._contract_write_key(pk, contract)
                 kwargs.pop('table_spec', None)
                 kwargs['table_contract'] = contract.to_dict()
+            self._ensure_strict_columns(data, contract)
             use_segment = bool(contract and contract.segment)
-            if use_segment and replace:
-                self._ensure_segment_conflict_supported(contract, 'replace')
+            if use_segment:
+                self._ensure_segment_boundary_types(contract)
+                if replace:
+                    self._ensure_segment_conflict_supported(contract, 'replace')
             if self._storage_engine == 'sqlite':
                 data = self._prepare_sqlite_rows(data, pk, contract, meta, kwargs)
             if contract:
@@ -5097,7 +5144,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         # 已有表只有物理列才能遮蔽 rowid 别名，单靠新声明并不能改变 INSERT 语义。
         declared = set(physical) if meta else set(names.values())
         known = {name for key, name in names.items()
-                 if name in declared or key not in ('rowid', '_rowid_', 'oid')}
+                 if name in declared or key not in _ROWID_ALIASES}
         if not isinstance(rows, list):
             rows = list(rows)
         normalized = rows
@@ -5109,7 +5156,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     target = names.setdefault(key, name)
                     if target in mapped:
                         raise BadArgument(f'row[{index}] 重复指定 SQLite 列 {target!r}')
-                    if key in ('rowid', '_rowid_', 'oid') and target not in declared:
+                    if key in _ROWID_ALIASES and target not in declared:
                         raise BadArgument(f'row[{index}] 禁止写入未声明的 SQLite 主键别名 {name!r}')
                     mapped[target] = value
                 known.update(mapped)
@@ -5118,19 +5165,27 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 normalized[index] = mapped
 
         if not meta and any(key not in columns for key in keys):
-            # 整批确定类型，避免不同分区或小段独立采样，或去重先吞掉不精确的键。
-            inferred = self.suggest_column_types(
-                normalized, column_type=columns,
-                n_suggest_check=write_kwargs.get('n_suggest_check', _DEFAULT_N_SUGGEST_CHECK),
-            )
+            # 只固定寻址、去重所需的键。普通列仍由首次实际建表的那组数据决定。
+            limit = write_kwargs.get('n_suggest_check', _DEFAULT_N_SUGGEST_CHECK)
             for field in keys:
-                if field not in columns and inferred.get(field) == 'float':
+                if field in columns:
+                    continue
+                declaration, affinity, _ = sqlite_partition_column(normalized, field, {}, keys, limit)
+                if affinity == 'REAL':
                     with closing(sqlite_partition_values(
-                        normalized, field, 'REAL', reject_inexact=True,
+                        normalized, field, affinity, reject_inexact=True,
                     )) as values:
                         for _ in values:
                             pass
-            write_kwargs['column_type'] = inferred
+                columns[field] = declaration
+            write_kwargs['column_type'] = columns
+        if not meta and len(normalized) > 1:
+            # 首个文件可能只看到浮点数或 NULL。对含有无法精确转为 REAL 的整数的
+            # 普通数值列固定 INTEGER 亲和性，SQLite 仍能原样保存非整数浮点值。
+            for field in names.values():
+                if field not in declared and needs_integer_affinity(normalized, field):
+                    columns[field] = 'integer'
+                    write_kwargs['column_type'] = columns
         return normalized
 
     @staticmethod
@@ -5144,6 +5199,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         field = partition.TS_COL
         groups = {}
         if self._storage_engine != 'sqlite':
+            self._confirm_partition_routing(partition, None, meta)
             for row in rows:
                 groups.setdefault(partition.get_key(row), []).append(row)
             return groups
@@ -5174,10 +5230,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
         return 2 if getattr(partition, '_every_unit', None) in ('hour', 'minute') else 1
 
     def _legacy_partition_routing(self, partition, affinity, meta):
-        if not meta or meta.get(_SQLITE_PARTITION_ROUTING) == self._routing_version(partition):
+        if not meta or meta.get(self._partition_routing_key) == self._routing_version(partition):
             return False
         if self._routing_version(partition) == 2:
             return True
+        if self._storage_engine != 'sqlite':
+            return False
         if partition.PARTITION_TYPE in ('range', 'duration'):
             return affinity in ('REAL', 'TEXT')
         return affinity != 'BLOB' and not (
@@ -5196,7 +5254,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     f'历史分区 {ref.logical_part!r} 无法按物理键继续写入。'
                     '请先运行 validate(deep=True) 检查，再用 repartition_to() 迁移到新表'
                 )
-        self._overwrite_table_meta({**meta, _SQLITE_PARTITION_ROUTING: self._routing_version(partition)})
+        self._overwrite_table_meta({**meta, self._partition_routing_key: self._routing_version(partition)})
 
     def _ensure_write_partition_compatible(self, partition, declared_contract=None, *, meta=_METADATA_UNSET):
         """锁内检查持久布局及尚未落盘的声明，不能由低层写入覆盖。"""
@@ -5262,6 +5320,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 continue
             self._ensure_ref_file_present(ref)
             refs.append(ref)
+        self._check_ref_aliases(refs)
         for start in range(0, len(normalized), 100):
             chunk = normalized[start:start + 100]
             if refs:
@@ -5289,7 +5348,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 for column, info in (meta.get('column_info') or {}).items()
                 if info.get('type') is not None
             })
-        else:
+        elif any(field not in columns for field in pk):
             columns = dict(self.suggest_column_types(
                 rows, column_type=columns,
                 n_suggest_check=write_kwargs.get('n_suggest_check', _DEFAULT_N_SUGGEST_CHECK),
@@ -5412,6 +5471,9 @@ class Table(TimeseriesQueryMixin, BaseTable):
         try:
             part_table_name = _PART_DATA_TABLE_NAME
             with self._part_db(part_dbfile, auto_commit=True) as part_db:
+                aliases = self._declared_aliases(current_meta)
+                if aliases:
+                    self._check_physical_aliases(part_db[part_table_name], aliases)
                 part_db[part_table_name].insert_all(
                     part_data,
                     replace=replace,
@@ -5503,11 +5565,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 )
 
     def _update_meta(self, part_key, ts_col, partition, createtable_meta):
-        if self._storage_engine == 'sqlite' and partition is not None:
+        if partition is not None:
             current = self.get_table_meta()
             version = self._routing_version(partition)
-            if current is None or current.get(_SQLITE_PARTITION_ROUTING) == version:
-                createtable_meta[_SQLITE_PARTITION_ROUTING] = version
+            if current is None or current.get(self._partition_routing_key) == version:
+                createtable_meta[self._partition_routing_key] = version
         # 更新table创建的meta信息，直接覆盖
         # Store partition info in createtable_meta if it exists
         if partition is not None:
@@ -5782,12 +5844,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
         # 先在各文件的事务内试加列并回滚，覆盖实际存量数据和 SQLite ALTER 限制。
         # 每次只借用一个连接，兼容连接预算为 1 的库。
         try:
-            with self._part_db(ref.path, auto_commit=True) as db, db.transaction() as conn:
+            with self._part_db(ref.path, auto_commit=True) as db, db.transaction():
                 part_table = db[_PART_DATA_TABLE_NAME]
                 for name, info in column_info.items():
                     part_table.add_column(name, sqlite_column_definition(info))
                 if preflight:
-                    conn.rollback()
+                    db.rollback()
         except sqlite3.Error as exc:
             raise SchemaConflict(
                 f'无法在已有分区 {ref.part_key!r} 新增列: {exc}。'
@@ -6005,12 +6067,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
             if not meta:
                 self._validate_create_request(createtable_meta)
                 if contract.partition:
-                    createtable_meta[_SQLITE_PARTITION_ROUTING] = self._routing_version(contract.to_partition())
+                    createtable_meta[self._partition_routing_key] = self._routing_version(contract.to_partition())
             else:
                 if not kwargs.get('alter', False) and columns.keys() - meta['column_info'].keys():
                     raise SchemaConflict('已有表新增列需要 create_table(..., alter=True)')
-                if _SQLITE_PARTITION_ROUTING in meta:
-                    createtable_meta[_SQLITE_PARTITION_ROUTING] = meta[_SQLITE_PARTITION_ROUTING]
+                if self._partition_routing_key in meta:
+                    createtable_meta[self._partition_routing_key] = meta[self._partition_routing_key]
                 self._evolve_sqlite_columns(
                     meta, createtable_meta, manual=True, column_order=kwargs.get('column_order'),
                 )

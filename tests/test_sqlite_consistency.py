@@ -283,3 +283,194 @@ def test_old_incomplete_segment_stats_do_not_hide_rows(uri, legacy):
         assert table.select(where=case) == [{'id': 2, 'v': 7}]
         assert table.delete(case) == 1
         assert table.validate(deep=True).ok
+
+
+@pytest.mark.parametrize('layout', [
+    {}, {'segment': Segment.rows(max_rows=1)}, {'partition': Partition.range('part', every=10)},
+])
+@pytest.mark.parametrize('other', [None, 3.5])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_key_inference_preserves_non_key_integer(uri, layout, other, reverse):
+    with Database(uri) as db:
+        table = db.table('t', pk=['part', 'id'], **layout)
+        rows = [{'part': 0, 'id': 1, 'v': 2**53 + 1}, {'part': 10, 'id': 2, 'v': other}]
+        table.write(rows[::-1] if reverse else rows)
+        assert table.select(order_by='id') == rows
+        assert table.select(where=Case('v', '=', 2**53 + 1)) == [rows[0]]
+        assert table.validate(deep=True).ok
+
+
+@pytest.mark.parametrize('mode', ['replace', 'ignore', 'upsert'])
+def test_int_enum_cannot_escape_key_precision_check(uri, mode):
+    from enum import IntEnum
+
+    class Key(IntEnum):
+        A = 2**53
+        B = 2**53 + 1
+
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'])
+        with pytest.raises(BadArgument, match='整数精度'):
+            table.write([{'id': Key.A}, {'id': Key.B}, {'id': 3.5}], mode=mode)
+        assert table.get_table_meta() is None
+
+
+def test_strict_upsert_validates_original_field_names(uri):
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], schema_policy='strict',
+                         columns={'id': 'integer', 'v': 'integer'})
+        table.write({'id': 1, 'v': 1})
+        with pytest.raises(SchemaConflict):
+            table.upsert_all([{'id': 1, 'V': 2}], pk=['id'])
+        assert table.select() == [{'id': 1, 'v': 1}]
+
+
+def test_late_strict_contract_checked_under_lock(uri, monkeypatch):
+    with Database(uri) as db, Database(uri) as other:
+        waiting = db['t']
+        first = other.table('t', pk=['id'], schema_policy='strict', columns={'id': 'integer'},
+                            partition=Partition.range('id', every=10))
+        before_lock(monkeypatch, waiting, lambda: first.write({'id': 1}))
+        with pytest.raises(SchemaConflict):
+            waiting.insert_all([{'id': 11, 'extra': 1}], pk=['id'])
+        assert first.select() == [{'id': 1}]
+
+
+@pytest.mark.parametrize('operation', ['replace', 'delete', 'select'])
+@pytest.mark.parametrize('alias', ['rowid', 'Oid', '_ROWID_'])
+def test_lost_business_alias_never_resolves_to_hidden_key(uri, alias, operation):
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], columns={'id': 'integer', alias: 'integer'})
+        table.write([{'id': 1, alias: 7}, {'id': 2, alias: 7}])
+        path = table._get_part_dbfile(None)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f'ALTER TABLE data RENAME COLUMN "{alias}" TO other')
+    with Database(uri) as db:
+        table = db.table('t')
+        assert any(issue.code == 'missing_alias_column' for issue in table.validate(deep=True).errors)
+        with pytest.raises(SchemaConflict):
+            if operation == 'replace':
+                table.write({'id': 3, alias: 1}, mode='replace')
+            elif operation == 'delete':
+                table.delete(Case(alias, '!=', 7))
+            else:
+                table.select(where=Case(alias, '=', 7))
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute('SELECT id, other FROM data ORDER BY id').fetchall() == [(1, 7), (2, 7)]
+
+
+def test_unverified_configured_stats_cannot_prune_on_read_or_append(uri):
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], segment=Segment.rows(max_rows=10, stats_columns=['v']))
+        table.write([{'id': 1, 'v': 1}, {'id': 2, 'v': 2}])
+        table.table_meta_db['_iosql_segments'].execute_params(
+            'UPDATE _iosql_segments SET stats_json=?', ['{"v":{"min":1,"max":1}}'], commit=True)
+    with Database(uri) as db:
+        table = db.table('t')
+        case = Case('v', '=', 2)
+        assert table.select(where=case) == [{'id': 2, 'v': 2}]
+        table.write({'id': 3, 'v': 1})
+        assert table.delete(case) == 1
+        assert table.validate(deep=True).ok
+
+
+def test_unsafe_boundary_affinity_rejected_before_mutation(uri):
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], time='ts', columns={'ts': 'integer'},
+                         segment=Segment.rows(max_rows=5))
+        table.write({'id': 1, 'ts': None})
+        meta = table.table_meta_db['_iosql_segments']
+        meta.execute('ALTER TABLE _iosql_segments RENAME COLUMN time_min TO old_min', commit=True)
+        meta.execute('ALTER TABLE _iosql_segments ADD COLUMN time_min TEXT', commit=True)
+        with pytest.raises(SchemaConflict, match='time_min'):
+            table.write({'id': 2, 'ts': 19})
+        assert table.select() == [{'id': 1, 'ts': None}]
+
+
+def test_wide_default_stats_append_and_delete(uri):
+    columns = {f'v{i}': 'integer' for i in range(1001)}
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], columns=columns, segment=Segment.rows(max_rows=5))
+        table.write({'id': 1, **dict.fromkeys(columns, 1)}, default=dict.fromkeys(columns, 7))
+        table.write({'id': 2})
+        assert table.segments()[0]['row_count'] == table.count_rows() == 2
+        assert table.select(fields=['id'], where=Case('v1000', '=', 7)) == [{'id': 2}]
+        assert table.delete(Case('id', '=', 1)) == 1
+        assert table.segments()[0]['row_count'] == 1
+        assert table.validate(deep=True).ok
+
+
+@pytest.mark.parametrize('every,wrong', [('1hour', '1970010100'), ('1min', '197001010000')])
+def test_parquet_misrouted_calendar_fails_before_replace(tmp_path, monkeypatch, every, wrong):
+    pytest.importorskip('duckdb')
+    uri = f'parquet://{tmp_path / "store"}'
+    partition = Partition.calendar('ts', every=every, timezone='UTC')
+    with Database(uri) as db:
+        table = db.timeseries('t', time=TimeColumn('ts', unit='ms', timezone='UTC'),
+                              pk=['ts'], columns={'ts': 'integer'}, symbol_column=None,
+                              partition=partition)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(partition), 'get_key', lambda self, row: wrong)
+            table.write({'ts': -1})
+        meta = table.get_table_meta()
+        meta.pop('parquet_partition_routing', None)
+        table._overwrite_table_meta(meta)
+    with Database(uri) as db:
+        table = db.table('t')
+        with pytest.raises(TableSpecConflict, match='repartition_to'):
+            table.write({'ts': -1}, mode='replace')
+        assert table.table_parts() == [wrong]
+        assert table.select(where=Case('ts', '=', -1)) == [{'ts': -1}]
+
+
+def test_failed_default_query_disables_pruning_after_commit(uri, monkeypatch):
+    from iosql.utils.mysqlite.table import Table as PhysicalTable
+
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], columns={'v': 'integer'}, segment=Segment.rows(max_rows=5))
+        table.write({'id': 1, 'v': 1}, default={'v': 7})
+        query = PhysicalTable.query
+
+        def fail_minimum(self, sql, *args, **kwargs):
+            if self.table_name == 'data' and 'MIN(' in sql:
+                raise sqlite3.OperationalError('模拟统计失败')
+            return query(self, sql, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(PhysicalTable, 'query', fail_minimum)
+            table.write({'id': 2})
+    with Database(uri) as db:
+        table = db.table('t')
+        segment, = table.segments()
+        assert segment['row_count'] == table.count_rows() == 2
+        assert segment['stats']['v']['complete'] is False
+        assert table.select(where=Case('v', '=', 7)) == [{'id': 2, 'v': 7}]
+        assert table.delete(Case('v', '=', 7)) == 1
+        assert table.validate(deep=True).ok
+
+
+def test_parquet_verified_calendar_allows_replace(tmp_path):
+    pytest.importorskip('duckdb')
+    uri = f'parquet://{tmp_path / "valid"}'
+    with Database(uri) as db:
+        table = db.timeseries('t', time=TimeColumn('ts', unit='ms', timezone='UTC'),
+                              pk=['ts'], columns={'ts': 'integer', 'v': 'text'}, symbol_column=None,
+                              partition=Partition.calendar('ts', every='1hour', timezone='UTC'))
+        table.write({'ts': -1, 'v': 'old'})
+        assert table.table_parts() == ['1969123123']
+    with Database(uri) as db:
+        table = db.table('t')
+        table.write({'ts': -1, 'v': 'new'}, mode='replace')
+        assert table.select() == [{'ts': -1, 'v': 'new'}]
+        assert table.validate(deep=True).ok
+
+
+def test_non_key_partition_prediction_keeps_exact_integer(uri):
+    with Database(uri) as db:
+        table = db.table('t', pk=['id'], partition=Partition.range('v', every=1))
+        rows = [{'id': 1, 'v': 3.5}, {'id': 2, 'v': 2**53 + 1}]
+        expected = [3, 2**53 + 1]
+        assert table.spec().parts_for(rows) == expected
+        assert table.write(rows).partitions_touched == expected
+        assert table.spec().parts_for(rows) == expected
+        assert table.select(where=Case('v', '=', 2**53 + 1)) == [rows[1]]

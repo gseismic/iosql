@@ -10,6 +10,22 @@ from .mysqlite.sql import normalize_sqlite_value, sqlite_affinity
 from .sqlite_schema import sqlite_column_rules
 
 
+def needs_integer_affinity(rows, field):
+    """判定未声明的普通数值列是否需要保留超出双精度表示范围的整数。"""
+    needed = False
+    for row in rows:
+        value = normalize_sqlite_value(row.get(field))
+        if value is None or isinstance(value, float):
+            continue
+        if not isinstance(value, int):
+            return False
+        if not -(2**63) <= value < 2**63:
+            raise OverflowError('Python int too large to convert to SQLite INTEGER')
+        if abs(value) > 2**53 and float(value) != value:
+            needed = True
+    return needed
+
+
 def sqlite_partition_column(rows, field, column_info, pk, n_suggest_check=None):
     if field in column_info:
         declaration = str(column_info[field].get('type') or 'TEXT')
@@ -18,6 +34,8 @@ def sqlite_partition_column(rows, field, column_info, pk, n_suggest_check=None):
         limit = n_suggest_check or len(rows)
         samples = ({field: row[field]} for row in islice(rows, limit))
         declaration = suggest_sqlite_column_types(samples, n_check=limit)[field]
+        if field not in pk and declaration != 'integer' and needs_integer_affinity(rows, field):
+            declaration = 'integer'
         inferred = True
     if declaration.isascii() and declaration.isalpha():
         # 普通类型名可直接求亲和性。带空格、列约束等声明交给 SQLite。
@@ -33,6 +51,9 @@ def sqlite_partition_values(rows, field, affinity, *, reject_inexact=False):
         conn = None
         for row in rows:
             value = normalize_sqlite_value(row[field])
+            # IntEnum 等 int 子类也按 SQLite 的整数参数校验，避免走临时表后才发生舍入。
+            if isinstance(value, int) and type(value) not in (int, bool):
+                value = int(value)
             if type(value) is int and not -(2**63) <= value < 2**63:
                 raise OverflowError('Python int too large to convert to SQLite INTEGER')
             if type(value) is int and affinity == 'REAL':

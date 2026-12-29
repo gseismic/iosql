@@ -1077,10 +1077,11 @@ Parquet 目标迁移后，表目录仍直接位于数据库根目录，与普通
 - 大文件导入优先使用 JSONL/CSV 和 `iosql import --batch-size`；JSON 数组格式保持兼容但不推荐用于数 GB 文件。
 - 配置 `Segment.rows(...)` 后，同一 logical partition 可以拆成多个物理 SQLite 文件；晚到数据会进入新的 active/delta segment，可用 `compact()` 显式整理为新的 sealed generation，再用 `validate(deep=True)` / `cleanup_obsolete()` 释放旧文件。
 - `layout_report()` 只做诊断，不会修改原库；重分区请使用 `repartition_to()` 写入新的目标库。
-- SQLite 按分区列的物理存储值寻址。`table.spec().parts_for(rows)` 按当前物理结构预测默认写入的地址。首次推断会拒绝无法精确保存的整数主键。
-- SQLite 契约写入请按声明提供主键。未声明的 `rowid`、`_rowid_`、`oid` 和同一物理列的重复指定会被拒绝。普通列在 `evolve` 写入时按 SQLite 的 ASCII 大小写规则匹配，`strict` 仍要求使用契约中的列名。
+- SQLite 按分区列的物理存储值寻址。`table.spec().parts_for(rows)` 按当前物理结构预测默认写入的地址。首次推断会拒绝无法精确保存的整数主键，包括 `IntEnum` 成员。首次写入时，未声明类型的普通数值列如果含有转换为 REAL 会损失精度的整数，将使用 INTEGER 亲和性。SQLite 仍会保留列中的小数。
+- SQLite 契约写入请按声明提供主键。未声明的 `rowid`、`_rowid_`、`oid` 和同一物理列的重复指定会被拒绝。如果业务列使用了这些别名，读写前会核对物理结构。`evolve` 按 SQLite 的 ASCII 大小写规则匹配普通列。`strict` 要求使用契约中的原始列名，包括 `upsert_all()`。
 - SQLite 计数或写入时发现已登记的目标文件或 `data` 表缺失，会报错并保留登记信息。请先核对备份和 `validate(deep=True)` 的结果。追加写入会绕开 `compact()` 发布失败后留下的未登记文件，可通过 `validate()` 的 `orphan_segment_file` 警告定位这些文件。`cleanup_obsolete()` 只处理已登记为 obsolete 的段。
-- SQLite 小时和分钟日历分区按当地时间向下取整。旧版在当地 1970-01-01 零点之前，可能把桶边界前不足一秒的数据写进下一桶。新版可读取旧分区，首次写入会核对实际归属，存在错位时请迁移到新表。
+- SQLite 和 Parquet 的小时、分钟日历分区均按当地时间向下取整。无法确认分区路由版本时，查询会保守扫描，写入前会核对数据归属。发现错位时请用 `repartition_to()` 迁移到新表。
+- SQLite 只用明确标记为完整的分段统计裁剪文件。统计不完整时仍会执行查询条件。时间和交易时段的清单边界列要求 BLOB 亲和性，避免数值被隐式转换成文本。结构不符合要求时，追加、删除和整理会在修改数据前报错，请改用新表。
 - 升级 SQLite 目录库前先退出旧版写进程。新版第一次写入时会检查可能受亲和性转换影响的历史分区。发现数据文件与主键实际值不一致时，用 `table.validate(deep=True)` 定位，再用 `table.repartition_to(target_uri)` 按现有存储值复制到新表。确认目标数据后再切换。如有物理主键冲突，需先核对应该保留的记录。
 - 单文件 mysqlite 的旧 NumPy BLOB 主键可检查后显式迁移。[升级说明](iosql/utils/mysqlite/README.md#升级旧-numpy-主键)
 - `columns={"col": "type"}` 中声明的列类型在自动建表时优先生效；未声明的列由数据推断。

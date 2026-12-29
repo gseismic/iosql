@@ -1,8 +1,9 @@
 """mysqlite 事务边界、预算等待与物理列回归。"""
 
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
@@ -10,7 +11,7 @@ from iosql.exception import BadArgument as IosqlBadArgument
 from iosql.utils.mysqlite import Database
 from iosql.utils.mysqlite.connection_pool import connection_deadline
 from iosql.utils.mysqlite.database import DatabaseError
-from iosql.utils.mysqlite.exception import BadArgument, NoSuchColumn
+from iosql.utils.mysqlite.exception import BadArgument, DuplicateColumn, NoSuchColumn
 
 
 def test_budget_waiter_can_reuse_returned_connection(tmp_path, monkeypatch):
@@ -193,3 +194,132 @@ def test_nested_explicit_rollback_does_not_end_outer_transaction(tmp_path):
                     db.commit()
             db['t'].insert({'id': 3})
         assert db['t'].select_all('id') == [{'id': 1}, {'id': 3}]
+
+
+@pytest.mark.parametrize('operation', ['query', 'insert', 'execute', 'conflict'])
+def test_single_statement_respects_borrowed_raw_transaction(tmp_path, operation):
+    with Database(tmp_path / 'db') as db, db.get_connection() as conn:
+        conn.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+        conn.execute('INSERT INTO t VALUES (1)')
+        if operation == 'query':
+            with pytest.raises(NoSuchColumn):
+                db['t'].select_all(['wrong'])
+        elif operation == 'conflict':
+            with pytest.raises(sqlite3.IntegrityError):
+                db['t'].insert({'id': 1})
+        elif operation == 'insert':
+            db['t'].insert({'id': 2})
+        else:
+            db.execute('INSERT INTO t VALUES (2)')
+        assert conn.in_transaction
+        assert conn.execute('SELECT COUNT(*) FROM t WHERE id=1').fetchone()[0] == 1
+        conn.rollback()
+        assert db['t'].count() == 0
+
+
+@pytest.mark.parametrize('operation', ['single', 'nested', 'batch'])
+def test_automatic_sqlite_rollback_aborts_whole_context(tmp_path, operation):
+    with Database(tmp_path / 'db') as db:
+        db.execute('CREATE TABLE t(id INTEGER UNIQUE ON CONFLICT ROLLBACK)')
+        table = db['t']
+        with pytest.raises(DatabaseError, match='回滚'):
+            with db.transaction():
+                table.insert({'id': 1})
+                with pytest.raises(sqlite3.IntegrityError):
+                    if operation == 'single':
+                        table.insert({'id': 1})
+                    elif operation == 'batch':
+                        table.insert_all([{'id': 1}])
+                    else:
+                        with db.transaction():
+                            table.insert({'id': 1})
+                assert not db.in_transaction()
+                with pytest.raises(DatabaseError, match='回滚'):
+                    table.insert({'id': 3})
+        assert table.count() == 0
+        with db.transaction():
+            table.insert({'id': 4})
+        assert table.select_all('*') == [{'id': 4}]
+
+
+@pytest.mark.parametrize('file_limit', [1, 2])
+def test_cross_pool_nested_wait_cannot_form_cycle(tmp_path, file_limit):
+    entered, leaving = Barrier(2), Barrier(2)
+
+    def borrow(first, second):
+        with first.transaction():
+            entered.wait(5)
+            try:
+                with connection_deadline(time.monotonic() + 1):
+                    with pytest.raises(IosqlBadArgument, match='max_process_connections'):
+                        second.tables()
+            finally:
+                leaving.wait(5)
+
+    with Database(tmp_path / 'a', max_connections=file_limit, max_process_connections=2) as a, \
+            Database(tmp_path / 'b', max_connections=file_limit, max_process_connections=2) as b, \
+            ThreadPoolExecutor(2) as executor:
+        futures = [executor.submit(borrow, a, b), executor.submit(borrow, b, a)]
+        for future in futures:
+            future.result(timeout=8)
+        assert a.tables() == b.tables() == []
+
+
+def test_ddl_commit_discards_late_schema_snapshot(tmp_path):
+    reading, finish = Event(), Event()
+
+    def pause(cursor, row):
+        reading.set()
+        assert finish.wait(5)
+        return sqlite3.Row(cursor, row)
+
+    def read_snapshot():
+        with db.get_connection() as conn:
+            old_factory = conn.row_factory
+            conn.row_factory = pause
+            try:
+                return table.default_values()
+            finally:
+                conn.row_factory = old_factory
+
+    with Database(tmp_path / 'db', wal=True) as db, ThreadPoolExecutor(1) as executor:
+        table = db['t']
+        table.execute('CREATE TABLE t(id INTEGER PRIMARY KEY, old TEXT)')
+        try:
+            with db.transaction():
+                table.add_column('v', 'INTEGER DEFAULT 7')
+                future = executor.submit(read_snapshot)
+                assert reading.wait(5)
+        finally:
+            finish.set()
+        assert 'v' not in future.result(timeout=5)
+        assert 'v' in table.default_values()
+
+
+@pytest.mark.parametrize('batch', [True, False])
+def test_ambiguous_numpy_defaulted_key_fails_before_insert(tmp_path, batch):
+    np = pytest.importorskip('numpy')
+    with Database(tmp_path / 'db') as db:
+        table = db['t']
+        table.execute("CREATE TABLE t(s TEXT DEFAULT 'k', id INTEGER, PRIMARY KEY(s,id))")
+        table.insert({'id': np.int64(42).tobytes()})
+        row = {'ID': np.int64(42), 'id': 55}
+        with pytest.raises(DuplicateColumn):
+            if batch:
+                table.insert_all([{'id': 1}, row], replace=True)
+            else:
+                table.insert(row, replace=True)
+        assert table.count() == 1
+
+
+@pytest.mark.parametrize('finish', ['commit', 'rollback'])
+def test_explicit_outer_finish_cannot_start_an_unmanaged_write(tmp_path, finish):
+    with Database(tmp_path / 'db') as db:
+        db.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+        with db.transaction():
+            db['t'].insert({'id': 1})
+            getattr(db, finish)()
+            assert not db.in_transaction()
+            with pytest.raises(DatabaseError):
+                db['t'].insert({'id': 2})
+        assert db['t'].count() == (1 if finish == 'commit' else 0)

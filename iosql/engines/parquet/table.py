@@ -110,6 +110,7 @@ class _ParquetSortKey(_SqliteSortKey):
 
 class Table(DirectoryTable):
     _storage_engine = 'parquet'
+    _partition_routing_key = 'parquet_partition_routing'
     _data_suffix = '.parquet'
     _reader_counts = {}
     _reader_counts_lock = threading.RLock()
@@ -136,6 +137,8 @@ class Table(DirectoryTable):
             )
             partition = contract.to_partition()
             meta['partition'] = partition.to_meta() if partition else None
+            if partition:
+                meta[self._partition_routing_key] = self._routing_version(partition)
             self._overwrite_table_meta(meta)
             self._persist_contract_metadata(contract)
         os.makedirs(self.table_part_path, exist_ok=True)

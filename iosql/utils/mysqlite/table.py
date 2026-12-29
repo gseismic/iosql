@@ -75,10 +75,10 @@ class Table:
         self._table_name = table_name
         self.verbose = self.database.verbose
         
-        self._table_info_cache = None
+        self._table_info_cache = {}
 
     def _invalidate_cache(self) -> None:
-        self._table_info_cache = None
+        self._table_info_cache = {}
         self.database._schema_changed(self)
 
     def invalidate_cache(self) -> None:
@@ -289,16 +289,7 @@ class Table:
             self.execute(sql, commit=True)
 
     def _handle_error_on_connection(self, e: Exception, conn: sqlite3.Connection) -> None:
-        """翻译 sqlite 错误为模块异常类型。
-
-        外层 db.transaction() 存在时连接是共享事务连接，
-        此处回滚会清空事务内先前未提交数据，故仅在非事务上下文回滚。
-        """
-        if not self.database.in_transaction():
-            try:
-                conn.rollback()
-            except sqlite3.Error:
-                pass
+        """这里只翻译异常，事务的提交和回滚由拥有该事务的上下文负责。"""
         str_e = str(e)
         if 'no column named' in str_e:
             match = _COLUMN_NAME_PATTERN.search(str_e)
@@ -326,21 +317,19 @@ class Table:
             raise e
 
     def _execute_params_on_connection(self, cursor: sqlite3.Cursor, conn: sqlite3.Connection,
-                                      sql: str, params: Optional[List[Any]] = None,
-                                      commit: Optional[bool] = None) -> None:
+                                      sql: str, params: Optional[List[Any]] = None) -> None:
         """在指定连接上执行带参数的SQL语句"""
         if self.verbose >= 2:
             logger.info(f'SQL: {sql}; params={params}')
 
         try:
-            cursor.execute(sql, normalize_sqlite_parameters(params))
-            self._try_commit_on_connection(conn, commit)
+            with self.database._statement(conn):
+                cursor.execute(sql, normalize_sqlite_parameters(params))
         except sqlite3.Error as e:
             self._handle_error_on_connection(e, conn)
 
     def _executemany_on_connection(self, cursor: sqlite3.Cursor, conn: sqlite3.Connection,
-                                  sql: str, list_values: List[Tuple], 
-                                  commit: Optional[bool] = None) -> None:
+                                  sql: str, list_values: List[Tuple]) -> None:
         """在指定连接上执行批量SQL语句"""
         if self.verbose >= 2:
             logger.info(f'executemany SQL: {sql}: len={len(list_values)}')
@@ -349,8 +338,8 @@ class Table:
             return
 
         try:
-            cursor.executemany(sql, normalize_sqlite_parameter_rows(list_values))
-            self._try_commit_on_connection(conn, commit)
+            with self.database._statement(conn):
+                cursor.executemany(sql, normalize_sqlite_parameter_rows(list_values))
         except sqlite3.Error as e:
             self._handle_error_on_connection(e, conn)
 
@@ -361,8 +350,8 @@ class Table:
         
         with self._get_cursor() as (cursor, conn):
             try:
-                cursor.execute(sql)
-                self._try_commit_on_connection(conn, commit)
+                with self.database._statement(conn):
+                    cursor.execute(sql)
             except sqlite3.Error as e:
                 self._handle_error_on_connection(e, conn)
 
@@ -370,7 +359,7 @@ class Table:
                        commit: Optional[bool] = None) -> None:
         self._check_write_commit(commit)
         with self._get_cursor() as (cursor, conn):
-            self._execute_params_on_connection(cursor, conn, sql, params, commit)
+            self._execute_params_on_connection(cursor, conn, sql, params)
 
     def executemany(self, sql: str, list_values: List[Tuple], commit: Optional[bool] = None) -> None:
         '''SQL简单封装
@@ -384,7 +373,7 @@ class Table:
         self._check_write_commit(commit)
 
         with self._get_cursor() as (cursor, conn):
-            self._executemany_on_connection(cursor, conn, sql, list_values, commit)
+            self._executemany_on_connection(cursor, conn, sql, list_values)
 
     @contextmanager
     def _query_cursor(self, sql, params=None):
@@ -430,30 +419,6 @@ class Table:
                 'auto_commit=False 时写入必须显式传 commit=True '
                 '或放在 database.transaction() 上下文中，否则会被连接归还时的 rollback 丢弃'
             )
-
-    def _try_commit_on_connection(self, conn: sqlite3.Connection, commit: Optional[bool]) -> None:
-        """在指定连接上尝试提交
-        
-        这个方法替代了原来的_try_commit方法，直接在给定的连接上操作，
-        避免了对self.conn的依赖，更适合连接池模式。
-        
-        Args:
-            conn: 数据库连接对象
-            commit: 是否提交事务，None表示根据auto_commit决定
-        """
-        if self.database.in_transaction():
-            return
-        if commit is None:
-            if self.auto_commit:
-                conn.commit()
-            else:
-                # 防御：低层 execute/execute_params 绕过 _check_write_commit 时也不能静默丢写
-                raise ValueError(
-                    'auto_commit=False 时写入必须显式传 commit=True '
-                    '或放在 database.transaction() 上下文中'
-                )
-        elif commit:
-            conn.commit()
 
     def select_one(self, fields: Optional[Union[str, List[str]]], where: Optional[str] = None, 
                    order_by: Optional[str] = None, option: Optional[str] = None) -> Optional[Dict]:
@@ -565,8 +530,6 @@ class Table:
                         cursor, conn, missing,
                     )
 
-        self._check_legacy_numpy_keys(cursor, batch_data)
-
         # 稳定结构只需按字段分组；类型推断延迟到真实建表/加列的冷路径。
         statements = [
             (
@@ -578,6 +541,7 @@ class Table:
             for fields, values in group_rows_by_keys(batch_data)
         ]
 
+        self._check_legacy_numpy_keys(cursor, batch_data)
         self._executemany_statements_on_connection(cursor, conn, statements)
 
     def _has_rowid_alias(self, cursor, name):
@@ -669,7 +633,7 @@ class Table:
                                               statements: List[Tuple[str, List[List[Any]]]]) -> None:
         """按顺序执行 (sql, 参数列表) 语句组，由外层统一提交。"""
         for sql, values in statements:
-            self._executemany_on_connection(cursor, conn, sql, values, commit=False)
+            self._executemany_on_connection(cursor, conn, sql, values)
 
 
     def _create_table_on_connection(self, cursor: sqlite3.Cursor, conn: sqlite3.Connection,
@@ -792,12 +756,7 @@ class Table:
         kv_string = ','.join([f'{quoted_sql_text(k)}=?' for k in kv.keys()])
         values = list(kv.values())
         sql = f'UPDATE {quoted_sql_text(self._table_name)} SET {kv_string} WHERE {where}'
-        with self._get_cursor() as (cursor, conn):
-            try:
-                cursor.execute(sql, normalize_sqlite_parameters(values))
-                self._try_commit_on_connection(conn, True)
-            except sqlite3.Error as e:
-                self._handle_error_on_connection(e, conn)
+        self.execute_params(sql, values, commit=True)
 
     def count(self, where: Optional[str] = None) -> int:
         sql = f'SELECT COUNT(*) FROM {quoted_sql_text(self._table_name)}'
@@ -916,14 +875,14 @@ class Table:
                 return self._table_info(owned_cursor)
         # 未提交 DDL 只对本连接可见，保存点回滚和原生 rollback 均不能泄露结构。
         in_transaction = cursor.connection.in_transaction
-        if not in_transaction:
-            cached = self._table_info_cache
-            if cached is not None:
-                return cached
+        # 失效时替换整个缓存。DDL 提交前已开始的读取只能写回旧对象。
+        cache = self._table_info_cache
+        if not in_transaction and 'columns' in cache:
+            return cache['columns']
         sql = f"PRAGMA table_info({quoted_sql_text(self.table_name)})"
         infos = [dict(item) for item in cursor.execute(sql)]
         if not in_transaction:
-            self._table_info_cache = infos
+            cache['columns'] = infos
         return infos
 
     def default_values(self, cursor: Optional[sqlite3.Cursor] = None) -> Dict[str, Any]:

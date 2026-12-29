@@ -68,7 +68,7 @@ table.insert_all(
 
 旧版 mysqlite 的参数绑定可能把 NumPy 数值标量保存为 BLOB。升级后，按原 NumPy 参数查询会绑定原生数值。对于同一把键，`insert()` 和 `insert_all()` 如果找到匹配旧参数字节的 BLOB 会报错，避免覆盖写入新增第二行。要读取旧键，可把已知 NumPy 标量用 `memoryview(old_key).tobytes()` 显式绑定为 BLOB。
 
-如果复合主键中包含 NumPy 数值且省略了其他键列，检查会采用 SQLite 的字面量默认值。遇到 `CURRENT_TIMESTAMP` 等无法安全复现的默认表达式时，请显式提供全部主键字段。
+同一行不能同时提供 `id` 和 `ID` 等按 SQLite 规则等价的列名，否则会抛出 `DuplicateColumn`。如果复合主键中包含 NumPy 数值且省略了其他键列，检查会采用 SQLite 的字面量默认值。遇到 `CURRENT_TIMESTAMP` 等无法安全复现的默认表达式时，请显式提供全部主键字段。
 
 先在数据库副本上确认哪些行来自旧 NumPy 写入，再指定原始 dtype 和字节序。下面的 `feed` 条件代表已经确认来源的业务字段。
 
@@ -126,7 +126,7 @@ db.force_close_all_connections()
 有活跃池时取活跃池声明上限的最小值（尊重正在使用的保守池），
 全部空闲时取各池声明上限的最大值（空闲的保守临时池不会永久压缩全局预算）。
 新建和复用连接都要满足预算。等待额度时可以复用本池刚归还的连接，也可以回收其他池的空闲连接。
-如果当前线程持有的连接已占满可用额度，再申请其他池的连接会立即报错。请先退出已持有的连接上下文，或调整 `max_process_connections`。
+线程持有一个池的连接时，只有能立即借到另一个池的连接才能嵌套使用。需要等待文件连接或进程配额时会抛出 `iosql.exception.BadArgument`，以免多个线程互相等待。请先归还持有的连接，或调整 `max_connections` 和 `max_process_connections`。
 
 `get_connection()` 在同一线程内可重入：嵌套调用复用同一连接（`max_connections=1`
 时在外层连接中调用需要连接的 API 不会死锁）。
@@ -149,9 +149,11 @@ with db.transaction():
     table.insert({"id": 2, "name": "Bob"})
 ```
 
-最外层 `transaction()` 正常退出时提交，异常退出时回滚。嵌套调用使用 SQLite 保存点。内层抛出异常后，外层可以捕获异常并继续写入。内层调用 `db.rollback()` 只回滚到当前保存点，`db.commit()` 仅允许在最外层事务中调用。
+最外层 `transaction()` 正常退出时提交，异常退出时回滚。嵌套调用使用 SQLite 保存点。内层异常只回滚到保存点时，外层可以捕获异常并继续写入。内层调用 `db.rollback()` 只回滚到当前保存点，`db.commit()` 仅允许在最外层事务中调用。
 
-如果通过 `get_connection()` 手动开启了原生事务，请先在原连接上完成提交或回滚，再进入 `transaction()` 或调用自带事务的批量写入。请勿在保存点内直接对原生连接执行提交或回滚。
+如果 `ON CONFLICT ROLLBACK` 等操作使 SQLite 回滚整个事务，`db.in_transaction()` 将返回 `False`。即使捕获原异常，继续写入或正常退出外层上下文也会抛出 `DatabaseError`。请退出上下文后重试整个事务。在最外层显式调用 `db.commit()` 或 `db.rollback()` 后，也应退出上下文再发起写入。
+
+通过 `get_connection()` 手动开启原生事务时，查询错误不会触发 mysqlite 回滚，普通单条写入也不会替调用方提交。请在原连接上完成提交或回滚，再进入 `transaction()` 或调用自带事务的写入方法（包括批量写入和需要检查旧 NumPy 主键的插入）。请勿在托管事务内直接对原生连接执行提交或回滚。
 
 Python 3.12 及以上使用 `sqlite3.LEGACY_TRANSACTION_CONTROL`。驱动参数 `autocommit=True` 和 `autocommit=False` 都会被拒绝。要控制 mysqlite 的单条语句自动提交，请用 `Database(auto_commit=...)`。
 

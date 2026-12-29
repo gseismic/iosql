@@ -1303,7 +1303,12 @@ class SegmentInfo:
             "time_max": self.time_max,
             "session_min": self.session_min,
             "session_max": self.session_max,
-            "stats": dict(self.stats or {}),
+            # 清单要求显式标记可信范围，对外仅标注无法完整统计的列。
+            "stats": {
+                name: ({"min": bounds.get("min"), "max": bounds.get("max")}
+                       if isinstance(bounds, dict) and bounds.get("complete") is True else bounds)
+                for name, bounds in (self.stats or {}).items()
+            },
             "sealed": self.sealed,
             "generation": self.generation,
             "state": self.state,
