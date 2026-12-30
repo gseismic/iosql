@@ -4,7 +4,30 @@ from contextlib import closing
 
 from ._migration_progress import emit
 from .engines.sqlite.query_util import SqlQuery
-from .exception import UnsafeOperation
+from .exception import MigrationVerificationError, UnsafeOperation
+
+
+def numeric_targets(columns):
+    """按 Parquet 实际的 DuckDB 列类型检查 SQLite 动态数值。"""
+    from .engines.parquet.table import _sql_type
+
+    types = {name: _sql_type(declaration) for name, declaration in columns.items()}
+    return {name: kind for name, kind in types.items() if kind in ('BIGINT', 'DOUBLE')}
+
+
+def check_numeric_values(rows, targets):
+    for row in rows:
+        for name, kind in targets.items():
+            value = row.get(name)
+            if kind == 'BIGINT':
+                if not isinstance(value, float) or (value.is_integer() and -(2**63) <= value < 2**63):
+                    continue
+            elif not isinstance(value, int) or float(value) == value:
+                continue
+            raise MigrationVerificationError(
+                f'SQLite 列 `{name}` 中的 {value!r} 无法无损转换为 Parquet {kind}，'
+                '请先在源数据中分列存储或转换为可精确表示的类型'
+            )
 
 
 class CountedSQLiteReader:

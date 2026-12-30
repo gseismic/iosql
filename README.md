@@ -501,8 +501,10 @@ SQLite 连接可能同时占用数据库、WAL 和 SHM 文件描述符；包含�
 进程预算耗尽时会跨连接池回收空闲连接；大量分区扫描使用带租约的线程安全 LRU，
 不会关闭其他线程正在使用的分区。`Database.close()` 或上下文管理器仍是
 确定性释放资源的首选方式；低层清理注册表使用弱引用，遗弃对象不会再被全局注册表
-保留。带 `order_by` 的查询若分区数超过 `max_ordered_read_connections` 或当前进程预算，
-会直接抛 `BadArgument`；应收窄查询范围、提高预算或去掉全局排序。外部归并仍是后续能力。
+保留。SQLite 和 Parquet 的有序流式查询带有过滤条件时，如果候选文件数超过
+`max_ordered_read_connections` 或 `max_process_connections`，会逐文件用原条件探测最多一行，
+再归并命中的文件。这能处理旧库缺少可信边界的窄时间窗查询，首批数据可能需要等待探测完成。
+实际归并所需的连接仍超限时会抛出 `BadArgument`，可收窄过滤范围、提高预算或去掉全局排序。
 
 同机协作 API 使用库级共享/独占租约：普通操作持共享租约；迁移、重分区、备份/恢复和重命名等操作申请独占租约。独占操作期间，新的协作 API 调用会立即抛出 `DatabaseBusy`；迁移通过 `lock_timeout` 等待正在进行的共享操作结束。同表写入仍由表级文件锁串行化。普通跨分区查询不保证统一数据快照，普通跨文件写入也没有崩溃原子性。原始文件访问、未接入协调协议的旧版客户端及多机共享 WAL 目录不受保护；详见[统一迁移与安全发布设计](docs/design/migration-api-20261018-unified.md)。
 
@@ -679,7 +681,9 @@ snapshot = ticks.latest(
 大结果集优先使用批量迭代接口，避免 `select()` / `to_list()` 一次性持有全部行。`iter_batches()` / `iter_select_batches()` 是主形态；`iter_rows()` / `iter_select()` 是它的逐行语法糖，逐条处理时更顺手：
 
 ```python
-for batch in ticks.query(start=start, end=end).iter_batches(batch_size=50_000):
+# 宽表只读本次需要的字段。根据每行大小和可用内存调整批量。
+query = ticks.query(start=start, end=end, columns=["symbol", "ts", "price"])
+for batch in query.iter_batches(batch_size=1024):
     process(batch)
 
 for row in table.iter_select(
@@ -918,6 +922,8 @@ CLI 对应 `--specs '{"kline_1m":{"partition":"duration(ts,every=1hour)"}}'`，�
 
 [SQLite 目录库备份示例](examples/17_safe_migration_and_paths.py) 使用公开的 `iosql backup` 命令创建并查询备份，运行后自动清理临时数据。
 
+从 SQLite 迁移到 Parquet 时，复制每批数据前会检查数值精度。例如，SQLite 同一 INTEGER 列可以保存 `2**53 + 1` 和 `0.025`，但 Parquet BIGINT 无法表示后者。遇到这种小数或转成 DOUBLE 会舍入的整数时，即使没有设置 `verify`，迁移也会抛出 `MigrationVerificationError`，正式目标保持不变。可先将不同精度要求的数据分列存储。`dry_run=True` 不读取每行的值，无法发现这类冲突。
+
 `verify="row-count"` 要求所有选中目标表不存在或为空，在发布前比较真实行数。`dry_run=True` 只持源共享锁，不连接目标，不创建业务临时目录；它不会验证目标连接、权限或已有表兼容性。源协调锁文件可以产生，待恢复的源库会报错。多个独立查询跨越发布时间可能分别读到旧版和新版。
 
 本地源和目标不能相同或互相包含，`temp_dir` 也不能位于目标库内。暂存目标视图需要额外磁盘空间，已有目标的未选中表也会进入暂存副本。
@@ -1077,11 +1083,12 @@ Parquet 目标迁移后，表目录仍直接位于数据库根目录，与普通
 - 大文件导入优先使用 JSONL/CSV 和 `iosql import --batch-size`；JSON 数组格式保持兼容但不推荐用于数 GB 文件。
 - 配置 `Segment.rows(...)` 后，同一 logical partition 可以拆成多个物理 SQLite 文件；晚到数据会进入新的 active/delta segment，可用 `compact()` 显式整理为新的 sealed generation，再用 `validate(deep=True)` / `cleanup_obsolete()` 释放旧文件。
 - `layout_report()` 只做诊断，不会修改原库；重分区请使用 `repartition_to()` 写入新的目标库。
-- SQLite 按分区列的物理存储值寻址。`table.spec().parts_for(rows)` 按当前物理结构预测默认写入的地址。首次推断会拒绝无法精确保存的整数主键，包括 `IntEnum` 成员。首次写入时，未声明类型的普通数值列如果含有转换为 REAL 会损失精度的整数，将使用 INTEGER 亲和性。SQLite 仍会保留列中的小数。
-- SQLite 契约写入请按声明提供主键。未声明的 `rowid`、`_rowid_`、`oid` 和同一物理列的重复指定会被拒绝。如果业务列使用了这些别名，读写前会核对物理结构。`evolve` 按 SQLite 的 ASCII 大小写规则匹配普通列。`strict` 要求使用契约中的原始列名，包括 `upsert_all()`。
+- SQLite 按分区列的物理存储值寻址。`table.spec().parts_for(rows)` 按当前物理结构预测默认写入的地址。自定义整数子类的路由会使用 SQLite 适配后的值。首次推断会拒绝无法精确保存的整数主键，包括 `IntEnum` 成员。
+- SQLite 首次写入默认在分区或分段前合并整批字段和类型。后续文件才出现的列也可用于初始 `column_order` 和 `unique`。未声明类型的普通数值列如果含有转换为 REAL 会损失精度的整数，将使用 INTEGER 亲和性。SQLite 仍会保留列中的小数。证券代码等需要保留前导零的字段建议显式声明为 `text`。
+- SQLite 契约写入请按声明提供主键。未声明的 `rowid`、`_rowid_`、`oid` 和同一物理列的重复指定会被拒绝。如果业务列使用了这些别名，查询时只核对实际读取的文件，删除前会先核对全部候选文件。`evolve` 按 SQLite 的 ASCII 大小写规则匹配普通列。`strict` 要求使用契约中的原始列名，包括 `upsert_all()`。
 - SQLite 计数或写入时发现已登记的目标文件或 `data` 表缺失，会报错并保留登记信息。请先核对备份和 `validate(deep=True)` 的结果。追加写入会绕开 `compact()` 发布失败后留下的未登记文件，可通过 `validate()` 的 `orphan_segment_file` 警告定位这些文件。`cleanup_obsolete()` 只处理已登记为 obsolete 的段。
 - SQLite 和 Parquet 的小时、分钟日历分区均按当地时间向下取整。无法确认分区路由版本时，查询会保守扫描，写入前会核对数据归属。发现错位时请用 `repartition_to()` 迁移到新表。
-- SQLite 只用明确标记为完整的分段统计裁剪文件。统计不完整时仍会执行查询条件。时间和交易时段的清单边界列要求 BLOB 亲和性，避免数值被隐式转换成文本。结构不符合要求时，追加、删除和整理会在修改数据前报错，请改用新表。
+- SQLite 只使用当前持续维护且明确标记为完整的分段统计裁剪文件。删除后刷新也遵循 `stats_columns`。追加到旧段时，若时间或交易日范围不可信，会从文件回读实际边界。时间和交易时段的清单边界列要求 BLOB 亲和性，避免数值被隐式转换成文本。结构不符合要求时，追加、删除和整理会在修改数据前报错，请改用新表。
 - 升级 SQLite 目录库前先退出旧版写进程。新版第一次写入时会检查可能受亲和性转换影响的历史分区。发现数据文件与主键实际值不一致时，用 `table.validate(deep=True)` 定位，再用 `table.repartition_to(target_uri)` 按现有存储值复制到新表。确认目标数据后再切换。如有物理主键冲突，需先核对应该保留的记录。
 - 单文件 mysqlite 的旧 NumPy BLOB 主键可检查后显式迁移。[升级说明](iosql/utils/mysqlite/README.md#升级旧-numpy-主键)
 - `columns={"col": "type"}` 中声明的列类型在自动建表时优先生效；未声明的列由数据推断。

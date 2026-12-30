@@ -125,9 +125,12 @@ def test_numeric_affinity_stats_never_prune_matching_string_keys(tmp_path, legac
                 target._upsert_segment_info(info)
         else:
             assert table.segments()[0]['stats']['id']['complete'] is False
-            assert ticks.segments()[0]['session_min'] is None
+            # STRING 的 NUMERIC 亲和性把 '01' 存成整数 1，专用边界取物理值。
+            assert ticks.segments()[0]['session_min'] == 1
+            assert ticks.validate(deep=True).ok
         assert table.select(where=Case('id', '=', '1')) == [{'id': 1, 'v': '保留'}]
         assert ticks.query(session='1').to_list() == [{'symbol': 'A', 'ts': 1, 'session': 1}]
+        assert ticks.query(session='01').to_list() == [{'symbol': 'A', 'ts': 1, 'session': 1}]
     if legacy_stats:
         with Database(f'sqlite://{tmp_path / "db"}') as reopened:
             assert reopened.table('t').select(where=Case('id', '=', '1')) == [{'id': 1, 'v': '保留'}]

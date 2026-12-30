@@ -78,8 +78,8 @@ class Table:
         self._table_info_cache = {}
 
     def _invalidate_cache(self) -> None:
-        self._table_info_cache = {}
         self.database._schema_changed(self)
+        self._table_info_cache = {}
 
     def invalidate_cache(self) -> None:
         """清除本对象缓存的表结构（列类型 / 默认值 / 主键）。
@@ -874,14 +874,14 @@ class Table:
             with self._get_cursor() as (owned_cursor, _):
                 return self._table_info(owned_cursor)
         # 未提交 DDL 只对本连接可见，保存点回滚和原生 rollback 均不能泄露结构。
-        in_transaction = cursor.connection.in_transaction
         # 失效时替换整个缓存。DDL 提交前已开始的读取只能写回旧对象。
         cache = self._table_info_cache
-        if not in_transaction and 'columns' in cache:
+        shared = self.database._can_share_schema(cursor.connection)
+        if shared and 'columns' in cache:
             return cache['columns']
         sql = f"PRAGMA table_info({quoted_sql_text(self.table_name)})"
         infos = [dict(item) for item in cursor.execute(sql)]
-        if not in_transaction:
+        if shared:
             cache['columns'] = infos
         return infos
 

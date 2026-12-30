@@ -77,3 +77,5 @@
 | 2026-12-25 01:11 | [SQLite 与 mysqlite 一致性修复](PLAN-20261225-001-model-unknown-sqlite-consistency.md) / [结果](PLAN-20261225-001-model-unknown-sqlite-consistency-OUTCOME.md) | 已完成（WORKTREE） | 25 项修复，新增 56 项回归，最终 2,000 通过、19 跳过、无失败。 |
 | 2026-12-25 02:20 | [SQLite 复审修复](PLAN-20261225-002-model-unknown-sqlite-review.md) | 进行中 | 覆盖复审 13 项，含共享日历路由、分段统计与 mysqlite 事务和并发。 |
 | 2026-12-25 02:35 | [SQLite 复审修复](PLAN-20261225-002-model-unknown-sqlite-review.md) / [结果](PLAN-20261225-002-model-unknown-sqlite-review-OUTCOME.md) | 已完成（WORKTREE） | 13 项修复，新增 48 项回归。各轮去重共 2048 通过、19 跳过、无失败。 |
+| 2026-12-30 07:42 | [SQLite 复审回归修复与查询优化](PLAN-20261230-001-model-unknown-sqlite-regressions.md) | 进行中 | 覆盖十项复审意见与列投影分批读取对照。 |
+| 2026-12-30 07:57 | [SQLite 复审回归修复与查询优化](PLAN-20261230-001-model-unknown-sqlite-regressions.md) / [结果](PLAN-20261230-001-model-unknown-sqlite-regressions-OUTCOME.md) | 已完成（WORKTREE） | 十项复审意见已处理。新增 54 项回归，分组合计 2102 通过、19 跳过。 |

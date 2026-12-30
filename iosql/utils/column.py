@@ -53,17 +53,19 @@ def sqlite_type_of_value(v):
     return 'text'
 
 
+SQLITE_TYPE_RANK = {'integer': 0, 'float': 1, 'blob': 2, 'text': 5}
+
+
 def sqlite_types_of_data(data, n_check=None):
     n_check = n_check or len(data)
 
     column_types = OrderedDict()
-    dict_rank = {'integer': 0, 'float': 1, 'blob':2, 'text': 5}
     for i, dic in enumerate(data):
         if i >= n_check:
             break
         for k, v in dic.items():
             type_ = sqlite_type_of_value(v)
-            if k in column_types and dict_rank[column_types[k]] > dict_rank[type_]:
+            if k in column_types and SQLITE_TYPE_RANK[column_types[k]] > SQLITE_TYPE_RANK[type_]:
                 pass
             else:
                 column_types[k] = type_

@@ -529,15 +529,19 @@ def _count_rows(plan, phase, count):
 
 def _copy(plans, publisher, source, batch_size, mode):
     from .engines.sqlite.table import Table as SQLiteTable
+    from ._migration_sqlite_parquet import CountedSQLiteReader, check_numeric_values, numeric_targets
 
     for plan in plans:
         target = publisher.table(plan)
         counted_reader = None
+        targets = {}
+        if (getattr(plan.source, '_storage_engine', None) == 'sqlite'
+                and getattr(target, '_storage_engine', None) == 'parquet'):
+            targets = numeric_targets(plan.target_spec.columns)
         if (source is None and type(plan.source) is SQLiteTable
                 and 'iter_batches' not in vars(plan.source)
                 and 'count_rows' not in vars(plan.source)
                 and getattr(target, '_storage_engine', None) == 'parquet'):
-            from ._migration_sqlite_parquet import CountedSQLiteReader
             align = (plan.source_spec.partition == plan.target_spec.partition
                      and plan.source_spec.segment is None and plan.target_spec.segment is None)
             counted_reader = CountedSQLiteReader(plan.source, batch_size, plan.name,
@@ -559,6 +563,8 @@ def _copy(plans, publisher, source, batch_size, mode):
                 for rows in iterator:
                     if not rows:
                         continue
+                    if targets:
+                        check_numeric_values(rows, targets)
                     written = target.write(rows, mode=mode)
                     plan.result.rows_copied += len(rows)
                     plan.result.batches += 1

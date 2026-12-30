@@ -182,6 +182,70 @@ def test_schema_cache_published_only_after_commit(tmp_path):
         assert 'v' in table.default_values()
 
 
+@pytest.mark.parametrize('finish', ['commit', 'rollback', 'return'])
+def test_raw_ddl_lease_does_not_publish_stale_schema(tmp_path, finish):
+    with Database(tmp_path / 'db') as db, ThreadPoolExecutor(1) as executor:
+        table = db['t']
+        table.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+        assert set(table.default_values()) == {'id'}
+        expected = {'id', 'v'} if finish == 'commit' else {'id'}
+        with db.get_connection() as conn:
+            conn.execute('BEGIN')
+            with db.get_connection() as nested:
+                assert nested is conn
+                table.add_column('v', 'INTEGER DEFAULT 7')
+            assert conn.in_transaction
+            assert 'v' in table.default_values()
+            assert set(executor.submit(table.default_values).result(timeout=3)) == {'id'}
+            if finish != 'return':
+                getattr(conn, finish)()
+                assert set(executor.submit(table.default_values).result(timeout=3)) == expected
+        with db.get_connection() as conn:
+            assert set(table.default_values()) == expected
+            queries = []
+            conn.set_trace_callback(queries.append)
+            try:
+                assert set(table.column_info()['column_type']) == expected
+            finally:
+                conn.set_trace_callback(None)
+            assert not queries
+
+
+@pytest.mark.parametrize('before_ddl', [False, True])
+def test_active_cursor_snapshot_cannot_repopulate_schema_after_raw_commit(tmp_path, before_ddl):
+    def read_old_schema():
+        with db.get_connection() as reader:
+            cursor = reader.execute('SELECT * FROM t')
+            try:
+                assert cursor.fetchone() is not None
+                assert not reader.in_transaction
+                reading.set()
+                assert committed.wait(5)
+                return table.default_values()
+            finally:
+                cursor.close()
+
+    reading, committed = Event(), Event()
+    with Database(tmp_path / 'db', wal=True) as db, ThreadPoolExecutor(1) as executor:
+        table = db['t']
+        table.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+        table.execute('INSERT INTO t VALUES(1),(2),(3)')
+        try:
+            with db.get_connection() as conn:
+                conn.execute('BEGIN')
+                if not before_ddl:
+                    table.add_column('v', 'INTEGER DEFAULT 7')
+                future = executor.submit(read_old_schema)
+                assert reading.wait(5)
+                if before_ddl:
+                    table.add_column('v', 'INTEGER DEFAULT 7')
+                conn.commit()
+        finally:
+            committed.set()
+        assert 'v' not in future.result(timeout=5)
+        assert 'v' in table.default_values()
+
+
 def test_nested_explicit_rollback_does_not_end_outer_transaction(tmp_path):
     with Database(tmp_path / 'db') as db:
         db.execute('CREATE TABLE t(id INTEGER PRIMARY KEY)')
@@ -265,7 +329,8 @@ def test_cross_pool_nested_wait_cannot_form_cycle(tmp_path, file_limit):
         assert a.tables() == b.tables() == []
 
 
-def test_ddl_commit_discards_late_schema_snapshot(tmp_path):
+@pytest.mark.parametrize('raw', [False, True])
+def test_ddl_commit_discards_late_schema_snapshot(tmp_path, raw):
     reading, finish = Event(), Event()
 
     def pause(cursor, row):
@@ -286,10 +351,14 @@ def test_ddl_commit_discards_late_schema_snapshot(tmp_path):
         table = db['t']
         table.execute('CREATE TABLE t(id INTEGER PRIMARY KEY, old TEXT)')
         try:
-            with db.transaction():
+            with (db.get_connection() if raw else db.transaction()) as conn:
+                if raw:
+                    conn.execute('BEGIN')
                 table.add_column('v', 'INTEGER DEFAULT 7')
                 future = executor.submit(read_snapshot)
                 assert reading.wait(5)
+                if raw:
+                    conn.commit()
         finally:
             finish.set()
         assert 'v' not in future.result(timeout=5)

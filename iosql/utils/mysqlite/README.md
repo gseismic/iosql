@@ -99,7 +99,7 @@ table.delete(where="order_id=1 AND line_id=2")
 `Database(auto_commit=False)` 时，不在 `transaction()` 中的写入同样会被拒绝。需要在一次事务里写多行时使用 `transaction()`。
 在 `transaction()` 中，外层上下文统一提交，因此单条语句可传 `commit=False`。
 
-表结构变化会自动失效缓存；如果通过 `db.execute()` 或外部连接直接执行了 DDL，请在使用 `column_info()` / `default_values()` / `pk()` 前手动调用 `table.invalidate_cache()`。
+通过 `table.add_column()` 等接口修改表结构会自动失效缓存。在 `db.get_connection()` 中自行开启事务后调用这些接口，提交或回滚仍由调用者负责。结构变更后到最外层连接归还前，同一 `Database` 的新读取不会向共享缓存写入旧结构。直接通过原生 SQL、`db.execute()` 或外部连接执行 DDL 时，请在提交后、使用 `column_info()` / `default_values()` / `pk()` 前手动调用 `table.invalidate_cache()`。
 
 列表或元组形式的 `fields` 只接受物理列名，拼错列名会报错。字符串形式的 `fields` 可使用 SQL 表达式。建索引前也会核对目标列。
 

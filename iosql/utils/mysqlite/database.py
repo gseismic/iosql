@@ -104,6 +104,8 @@ class Database(object):
         if pragma_dict is None or not pragma_dict.get('journal_mode'):
             self._pragma_dict['journal_mode'] = 'wal' if wal else 'delete'
         self._local = threading.local()
+        self._schema_generation = object()
+        self._raw_schema_writers = set()
         self._pid = os.getpid()
         
         # 添加连接池
@@ -203,11 +205,24 @@ class Database(object):
         if transaction_conn is not None:
             yield transaction_conn
             return
+        raw_conn = getattr(self._local, 'raw_conn', None)
+        if raw_conn is not None:
+            yield raw_conn
+            return
 
         self._ensure_db_dir()
 
         with self._pool.get_connection() as conn:
-            yield conn
+            local = self._local
+            local.raw_conn = conn
+            # 先取版本再检查写者，保证与并发 DDL 重叠的租约不会拿到新版本。
+            generation = self._schema_generation
+            local.schema_generation = None if self._raw_schema_writers else generation
+            try:
+                yield conn
+            finally:
+                del local.raw_conn, local.schema_generation
+                self._raw_schema_writers.discard(id(conn))
 
     def _ensure_open(self) -> None:
         self._ensure_current_process()
@@ -220,6 +235,7 @@ class Database(object):
         if current_pid == self._pid:
             return False
         self._local = threading.local()
+        self._raw_schema_writers = set()
         self._lock = threading.Lock()
         self._pid = current_pid
         return True
@@ -312,6 +328,17 @@ class Database(object):
     def _schema_changed(self, changed_table):
         if self.in_transaction():
             self._local.changed_tables.add(changed_table)
+        else:
+            conn = getattr(self._local, 'raw_conn', None)
+            if conn is not None and conn.in_transaction:
+                # 原生 commit/rollback 没有回调。最外层租约归还前禁止发布结构快照。
+                self._raw_schema_writers.add(id(conn))
+        self._schema_generation = object()
+
+    def _can_share_schema(self, conn):
+        # 未读完的 SELECT 也可持有旧快照，SQLite 此时的 in_transaction 为 False。
+        return (not conn.in_transaction and getattr(self._local, 'raw_conn', None) is conn
+                and self._local.schema_generation is self._schema_generation)
 
     @contextmanager
     def transaction(self, immediate: bool = True):
