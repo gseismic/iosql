@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import heapq
 import json
 import math
@@ -56,7 +57,7 @@ from ...spec import (
     _normalize_column_ranges,
 )
 from ...table import BaseTable, resolve_select_fields
-from ...coordination import guard_query
+from ...coordination import guard_query, guarded
 from ...utils.column import sqlite_type_of_value, suggest_sqlite_column_types
 from ...utils.createtable import build_createtable_meta
 from ...utils.mysqlite import Database as MyDatabase
@@ -69,6 +70,7 @@ from ...utils.storage_identity import iosql_table_names, is_iosql_table
 
 # from mysqlite import Database as MyDatabase
 from ...utils.mysqlite.exception import NoSuchColumn, NoSuchTable
+from ...utils.mysqlite.table import _validate_insert_options
 from ...utils.mysqlite.sql import (
     normalize_sqlite_parameters,
     normalize_sqlite_value,
@@ -435,6 +437,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
     def __init__(self, *args, **kwargs):
         pragma_dict = kwargs.pop("pragma_dict", None)
+        defer_page_size = kwargs.pop("_defer_page_size", False)
         max_open_partitions = kwargs.pop("max_open_partitions", 5)
         max_connections_per_file = kwargs.pop("max_connections_per_file", 1)
         max_process_connections = kwargs.pop("max_process_connections", 32)
@@ -482,6 +485,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
         super().__init__(*args, **kwargs)
         # Load partition from metadata after initialization
         self._partition = self._load_partition()
+        if self._page_size_pending and not defer_page_size:
+            self._try_backfill_page_size()
         self.logger = logger
 
     @contextmanager
@@ -770,23 +775,55 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 return 0
         path = self._get_part_dbfile(ref[0])
         if not os.path.isfile(path):
-            return 0
+            logger.warning(f'表 {self._table_name} 采样文件缺失，暂不补写 SQLite 页大小: {path}')
+            return None
         reservation = reserve_process_connections(1, self._max_process_connections)
         try:
             with closing(self._open_part_read_conn(path)) as conn:
                 return conn.execute('PRAGMA page_size').fetchone()[0]
+        except (sqlite3.Error, UnsafeOperation) as exc:
+            # 专用只读连接会包装 SQLite 初始化异常。路径校验等错误仍应上抛。
+            if isinstance(exc, UnsafeOperation) and not isinstance(exc.__cause__, sqlite3.Error):
+                raise
+            logger.warning(f'表 {self._table_name} 无法读取采样文件，暂不补写 SQLite 页大小: {path}: {exc}')
+            return None
         finally:
             release_process_connections(reservation)
+
+    @guarded
+    def _try_backfill_page_size(self):
+        """普通打开时才尝试补写，失败后保留读取和下次重试的机会。"""
+        if not self._page_size_pending:
+            return
+        # 使用连接实际生效的值，兼容大小写、布尔和字符串配置。在创建表锁和库标记前退出。
+        with self.table_meta_db.get_connection() as conn:
+            if conn.execute('PRAGMA query_only').fetchone()[0]:
+                self._page_size_pending = False
+                return
+        try:
+            self._backfill_page_size()
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                raise
+            logger.warning(f'表 {self._table_name} 只读，未补写 SQLite 页大小: {exc}')
+        except sqlite3.OperationalError as exc:
+            if 'readonly' not in str(exc).lower():
+                raise
+            logger.warning(f'表 {self._table_name} 只读，未补写 SQLite 页大小: {exc}')
 
     def _backfill_page_size(self):
         """只在旧表首次打开时补一个字段。读数据文件和写元数据不同时占用连接。"""
         with self._mutation_lock():
             meta = self.get_table_meta()
             if not meta or _PAGE_SIZE_KEY in meta:
-                return meta
+                self._page_size_pending = False
+                return
             size = self._pragma_dict.get('page_size')
             if size is None:
-                size = max(_estimate_page_size(len(meta['column_info'])), self._legacy_page_size())
+                previous = self._legacy_page_size()
+                if previous is None:
+                    return
+                size = max(_estimate_page_size(len(meta['column_info'])), previous)
             # 原样保留旧版契约、扩展字段及列序，不走重新建表的元数据归一化。
             with self.table_meta_db.transaction(immediate=True) as conn:
                 raw = conn.execute(
@@ -799,8 +836,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     f'UPDATE {_TABLE_META_TABLE_NAME} SET meta=? WHERE table_name=?',
                     (json.dumps(stored), self._table_name),
                 )
-            meta[_PAGE_SIZE_KEY] = size
-            return meta
+            self._page_size_pending = False
 
     def _load_partition(self) -> Partition | None:
         """Load partition from table metadata.
@@ -809,14 +845,9 @@ class Table(TimeseriesQueryMixin, BaseTable):
             Partition object if partition info exists, None otherwise
         """
         meta = self.get_table_meta()
-        if self._storage_engine == 'sqlite' and meta and _PAGE_SIZE_KEY not in meta:
-            # 只读打开不因升级失败而丧失读取能力，下次可写打开时重试。
-            try:
-                meta = self._backfill_page_size()
-            except (PermissionError, sqlite3.OperationalError) as exc:
-                if not isinstance(exc, PermissionError) and 'readonly' not in str(exc).lower():
-                    raise
-                logger.warning(f'表 {self._table_name} 只读，未补写 SQLite 页大小: {exc}')
+        self._page_size_pending = (
+            self._storage_engine == 'sqlite' and bool(meta) and _PAGE_SIZE_KEY not in meta
+        )
         if meta and "partition" in meta and meta["partition"]:
             partition_meta = meta["partition"]
             if isinstance(partition_meta, dict) and "type" in partition_meta:
@@ -1718,7 +1749,10 @@ class Table(TimeseriesQueryMixin, BaseTable):
         if deep:
             self._validate_partition_metadata(result)
         # 一次取全量 refs：校验用可见部分，孤儿扫描必须带 obsolete
-        all_refs = self._physical_part_refs(include_obsolete=True)
+        # SQLite 普通分区的统计来自数据文件，先定位文件，避免坏页在完整性检查前中断诊断。
+        all_refs = self._physical_part_refs(
+            include_obsolete=True, lightweight=self._storage_engine == 'sqlite',
+        )
         self._validate_compact_generations(all_refs, result)
         if include_obsolete:
             refs = all_refs
@@ -2231,12 +2265,15 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 f'SQLite table `{_PART_DATA_TABLE_NAME}` does not exist',
             )
             return
-
+        if integrity != ['ok']:
+            return
         try:
             self._check_ref_aliases([ref])
         except SchemaConflict as exc:
             self._add_segment_issue(result, ref, 'missing_alias_column', str(exc))
             return
+        if ref.segment_id < 0:
+            ref = self._legacy_file_info(ref.logical_part, ref.path)
         self._validate_segment_row_count(ref, result)
         self._validate_segment_time_bounds(ref, result)
         self._validate_segment_session_bounds(ref, result)
@@ -3499,6 +3536,10 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 sealed=True,
                 state='sealed',
             )
+        return self._legacy_file_info(logical_part, path)
+
+    def _legacy_file_info(self, logical_part, path):
+        """读取普通分区的行数和统计，供布局报告和深度校验使用。"""
         time_min, time_max = self._data_file_time_range(logical_part)
         session_min, session_max = self._data_file_session_range(logical_part)
         stats = self._data_file_column_stats(logical_part)
@@ -5663,6 +5704,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
         if not os.path.isfile(part_dbfile):
             if self._registered_data_file(part, logical_part):
                 raise UnsafeOperation(f'已登记的分区数据文件缺失: {part_dbfile}')
+            _validate_insert_options(batch_size, commit)
             # 首次尝试 INSERT 就会建文件并启用 WAL，不能等到 CREATE TABLE。
             page_size = self._new_page_size(current_meta, len(column_type or {}), part_data)
         try:
@@ -6190,6 +6232,9 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     )
                 db = self._db_parts.get(part_dbfile)
                 if db is not None and not db.is_closed():
+                    if page_size is not None and not os.path.isfile(part_dbfile):
+                        # 上次建连可能在创建文件前失败，池仍在缓存中。按本次样本更新后再建连。
+                        db.pragma('page_size', page_size)
                     db.auto_commit = auto_commit
                     self._db_parts.move_to_end(part_dbfile)
                     self._db_parts_status[part_dbfile] = True

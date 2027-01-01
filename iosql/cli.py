@@ -358,10 +358,10 @@ def _parse_partition_value(value: str) -> Any:
         return text
 
 
-def _require_table(db: Database, table: str):
+def _require_table(db: Database, table: str, *, for_write: bool = False):
     if table not in db.table_names():
         _fail(f"表不存在: {table}")
-    return db.table(table)
+    return db.table(table) if for_write else db._table_for_inspection(table)
 
 
 def _known_partitions(table_obj, include_obsolete: bool = False) -> set:
@@ -1325,7 +1325,7 @@ def update_metadata(
     source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
-        t = _require_table(db, table)
+        t = _require_table(db, table, for_write=True)
         result = t.update_metadata(**kwargs)
         _echo_json(result if result is not None else t.describe())
     finally:
@@ -1474,7 +1474,7 @@ def compact(
     source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
-        table_obj = _require_table(db, table)
+        table_obj = _require_table(db, table, for_write=True)
         partition_value = _parse_partition_value(partition)
         _validate_partition_arg(table_obj, partition_value)
         result = table_obj.compact(
@@ -1532,7 +1532,7 @@ def cleanup_obsolete(
     source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
-        table_obj = _require_table(db, table)
+        table_obj = _require_table(db, table, for_write=yes)
         partition_value = _parse_partition_value(partition)
         # 允许清理仅存在于 obsolete segment 中的分区
         _validate_partition_arg(
@@ -1772,7 +1772,7 @@ def import_data(
     batches_committed = 0
     failure: Optional[str] = None
     try:
-        t = _require_table(db, table)
+        t = _require_table(db, table, for_write=True)
         table_spec = t.spec()
         if not table_spec:
             _fail(f"表无契约，无法使用 table.write(): {table}")
@@ -1835,7 +1835,7 @@ def doctor(
             return
 
         for tname in sorted(table_names):
-            t = _require_table(db, tname)
+            t = _require_table(db, tname, for_write=fix)
             table_spec = t.spec()
             if not table_spec or not table_spec.primary_key:
                 typer.echo(f"[{tname}] 无表契约或无主键，跳过")
@@ -2299,7 +2299,7 @@ def index_create(
     source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
-        table_obj = _require_table(db, table)
+        table_obj = _require_table(db, table, for_write=True)
         table_spec = table_obj.spec()
         if table_spec:
             valid_columns = set(table_spec.columns or {})
@@ -2325,7 +2325,7 @@ def index_drop(
     source_uri, _ = _require_source(source)
     db = Database(source_uri)
     try:
-        dropped = _require_table(db, table).drop_index(column)
+        dropped = _require_table(db, table, for_write=True).drop_index(column)
     finally:
         db.close()
     _echo_json({"table": table, "column": column, "dropped": dropped})

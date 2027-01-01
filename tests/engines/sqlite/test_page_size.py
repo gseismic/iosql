@@ -1,15 +1,19 @@
 """验证建库页大小、WAL 和存量数据的兼容性。"""
 
+import errno
 import json
+import os
 import shutil
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
 from iosql import Database, Partition, Segment
-from iosql.exception import BadArgument, UnsafeOperation
+from iosql.exception import BadArgument, MigrationError, UnsafeOperation
 from iosql.utils.mysqlite import Database as SQLiteFile
+from iosql.utils.mysqlite.exception import BadArgument as FileBadArgument
 
 
 def _settings(path):
@@ -178,3 +182,201 @@ def test_invalid_page_size_rejected_before_creating_file(tmp_path):
             table.write({"id": 2})
         assert table.select() == [{"id": 1}]
         assert len(table.segments()) == 1
+
+
+def _stored_meta(root):
+    with closing(sqlite3.connect(root / "t" / "meta.sqlite3")) as conn:
+        return json.loads(conn.execute("SELECT meta FROM meta WHERE table_name='t'").fetchone()[0])
+
+
+def _legacy_table(root, *, segmented=False):
+    """构造有两个数据文件、尚无页大小记录的旧表。"""
+    with Database(f"sqlite://{root}", pragma_dict={"page_size": 8192}) as db:
+        table = db.table("t", pk=["id"], columns={"id": "integer"},
+                         partition=Partition.range("id", every=10),
+                         segment=Segment.rows(max_rows=1) if segmented else None)
+        table.write([{"id": 1}, {"id": 11}])
+        paths = [Path(s["path"]) for s in table.segments()]
+    meta = _stored_meta(root)
+    del meta["sqlite_page_size"]
+    with closing(sqlite3.connect(root / "t" / "meta.sqlite3")) as conn, conn:
+        conn.execute("UPDATE meta SET meta=?", (json.dumps(meta),))
+    (root / "t" / ".iosql.write.lock").unlink()
+    return meta, paths
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_migration_does_not_upgrade_source(tmp_path, dry_run):
+    """迁移或预览不修改源表，同一实例随后正常打开仍应执行一次补写。"""
+    root, dest = tmp_path / "src", tmp_path / "dst"
+    before, _ = _legacy_table(root)
+    with Database(root) as db:
+        result = db.migrate_to(f"sqlite://{dest}", dry_run=dry_run, verify="row-count")
+        assert result.source_rows == 2
+        assert dest.exists() is not dry_run
+        assert _stored_meta(root) == before
+        assert not (root / "t" / ".iosql.write.lock").exists()
+        assert db["t"].get_table_meta()["sqlite_page_size"] == 8192
+
+
+def test_first_open_after_publication_refreshes_cached_declaration(tmp_path):
+    """迁移发布空表后，已缓存的旧声明在首次普通打开时就应按新契约补齐。"""
+    with Database(f"sqlite://{tmp_path / 'src'}") as src, Database(f"sqlite://{tmp_path / 'dst'}") as dst:
+        columns = {"id": "integer", **{f"v{i}": "float" for i in range(499)}}
+        src.table("t", pk=["id"], columns=columns)
+        dst.table("t", pk=["id"], columns={"id": "integer"})
+        src.migrate_to(dst.uri, verify="row-count")
+        assert dst["t"].get_table_meta()["sqlite_page_size"] == 8192
+
+
+@pytest.mark.parametrize("verify", ["row-count", None])
+def test_rejected_migration_leaves_target_page_size_untouched(tmp_path, verify):
+    """预检拒绝或暂存写入冲突时，源实例的显式页大小都不能泄漏到正式目标。"""
+    dest = tmp_path / "dst"
+    before, _ = _legacy_table(dest)
+    with Database(f"sqlite://{tmp_path / 'src'}", pragma_dict={"page_size": 32768}) as db:
+        table = db.table("t", pk=["id"], columns={"id": "integer"},
+                         partition=Partition.range("id", every=10))
+        table.write({"id": 1})
+        if verify:
+            with pytest.raises(BadArgument, match="row-count"):
+                table.migrate_to(f"sqlite://{dest}", verify=verify)
+        else:
+            with pytest.raises(MigrationError) as error:
+                table.migrate_to(f"sqlite://{dest}")
+            assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+    assert _stored_meta(dest) == before
+    assert not (dest / "t" / ".iosql.write.lock").exists()
+    with Database(dest) as db:
+        db["t"].write({"id": 21})
+        assert _sizes(db["t"]) == [8192] * 3
+
+
+@pytest.mark.parametrize("segmented", [True, False])
+def test_damaged_sample_does_not_block_diagnosis(tmp_path, segmented):
+    """采样失败时能查询健康分区并报告坏段，修复文件后再补写真实页大小。"""
+    root = tmp_path / "damaged"
+    before, paths = _legacy_table(root, segmented=segmented)
+    original = paths[-1].read_bytes()
+    paths[-1].write_bytes(b"invalid database" * 512)
+    with Database(root) as db:
+        table = db["t"]
+        assert table.select(where="id == 1") == [{"id": 1}]
+        report = table.validate(deep=True)
+        assert report.checked_segments == 2
+        assert "sqlite_integrity_failed" in {e.code for e in report.errors}
+        assert "row_count_mismatch" not in {e.code for e in report.errors}
+        with pytest.raises((sqlite3.DatabaseError, UnsafeOperation)):
+            table.select(where="id == 11")
+    assert _stored_meta(root) == before
+    paths[-1].write_bytes(original)
+    with Database(root) as db:
+        assert db["t"].get_table_meta()["sqlite_page_size"] == 8192
+
+
+@pytest.mark.parametrize("mode", ["readonly", "write"])
+def test_web_read_does_not_sample_or_upgrade_legacy_tables(tmp_path, monkeypatch, mode):
+    """只读列表和契约查询应只读清单，不应打开采样文件或启动升级。"""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from iosql.engines.sqlite import Table
+    from iosql.web import create_app
+
+    root = tmp_path / "web"
+    before, _ = _legacy_table(root)
+    samples = []
+    original = Table._legacy_page_size
+
+    def sample(table):
+        samples.append(table.table_name)
+        return original(table)
+
+    monkeypatch.setattr(Table, "_legacy_page_size", sample)
+    with TestClient(create_app(f"sqlite://{root}", mode=mode), base_url="http://localhost") as client:
+        assert client.get("/api/tables").status_code == 200
+        assert client.get("/api/table/t/spec").status_code == 200
+        assert samples == []
+        assert _stored_meta(root) == before
+        assert not (root / "t" / ".iosql.write.lock").exists()
+        if mode == "write":
+            assert client.post("/api/table/t/write", json={"rows": [{"id": 21}]}).status_code == 200
+            assert samples == ["t"]
+            assert _stored_meta(root)["sqlite_page_size"] == 8192
+
+
+@pytest.mark.parametrize("command", ["spec", "cleanup-obsolete", "repartition"])
+def test_cli_inspection_does_not_upgrade_legacy_tables(tmp_path, command):
+    """只读检查、清理预览和重分区预览均应保持正式源库不变。"""
+    from typer.testing import CliRunner
+    from iosql.cli import app
+
+    root = tmp_path / "source"
+    before, _ = _legacy_table(root, segmented=True)
+    args = [command, "-s", str(root), "-t", "t"]
+    if command == "repartition":
+        args += ["--partition", "range(id,width=20)", "--target", str(tmp_path / "dst"), "--dry-run"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert _stored_meta(root) == before
+    assert not (root / "t" / ".iosql.write.lock").exists()
+
+
+@pytest.mark.parametrize("value", [1, "ON", True])
+def test_query_only_does_not_claim_unmarked_legacy_database(tmp_path, value):
+    """旧库只读打开不能创建类型标记或表写锁，也不应补页大小。"""
+    root = tmp_path / "unmarked"
+    before, _ = _legacy_table(root)
+    marker = root / "__iosql_database__.json"
+    marker.unlink()
+    with Database(root, pragma_dict={"QUERY_ONLY": value}) as db:
+        assert db.table("t").count_rows() == 2
+    assert not marker.exists()
+    assert not (root / "t" / ".iosql.write.lock").exists()
+    assert _stored_meta(root) == before
+
+
+def test_readonly_filesystem_defers_page_size(tmp_path, monkeypatch):
+    """只读挂载不允许创建表锁时仍可查，下次可写打开重试。"""
+    root = tmp_path / "readonly"
+    before, _ = _legacy_table(root)
+    original = os.open
+
+    def deny_write_lock(path, flags, *args, **kwargs):
+        if str(path).endswith(".iosql.write.lock"):
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), path)
+        return original(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch, Database(root) as db:
+        patch.setattr(os, "open", deny_write_lock)
+        assert db["t"].count_rows() == 2
+    assert _stored_meta(root) == before
+    with Database(root) as db:
+        assert db["t"].get_table_meta()["sqlite_page_size"] == 8192
+
+
+@pytest.mark.parametrize("failure", ["batch_size", "commit", "connect"])
+def test_retry_first_write_uses_current_sample(tmp_path, monkeypatch, failure):
+    """首写未建文件便失败后，宽行重试时真实页大小与元数据以及后续分区一致。"""
+    with Database(f"sqlite://{tmp_path / 'retry'}") as db:
+        table = db.table("t", pk=["id"], columns={"id": "integer", "v": "text"},
+                         partition=Partition.range("id", every=10))
+        row = {"id": 1, "v": "x"}
+        if failure == "connect":
+            original = sqlite3.connect
+
+            def unavailable(path, *args, **kwargs):
+                if str(path).endswith("0.sqlite3"):
+                    raise sqlite3.OperationalError("模拟建连失败")
+                return original(path, *args, **kwargs)
+
+            with monkeypatch.context() as patch, pytest.raises(sqlite3.OperationalError, match="模拟"):
+                patch.setattr(sqlite3, "connect", unavailable)
+                table.write(row)
+        else:
+            with pytest.raises(FileBadArgument if failure == "batch_size" else ValueError, match=failure):
+                table.write(row, **{failure: 0})
+        assert not list(Path(table.table_part_path).glob("*.sqlite3"))
+        table.write({"id": 2, "v": "x" * 6000})
+        table.write({"id": 12})
+        assert table.get_table_meta()["sqlite_page_size"] == 8192
+        assert _sizes(table) == [8192, 8192]

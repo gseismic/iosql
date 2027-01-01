@@ -5,7 +5,7 @@ import warnings
 import weakref
 from dataclasses import replace
 from functools import wraps
-from .coordination import guard_database_class
+from .coordination import guard_database_class, guarded
 
 from .utils.schema import parse_db_schema
 from .exception import (
@@ -206,6 +206,11 @@ class Database(object):
             ensure_storage_engine(resolved, claim=True)
         return database
 
+    def _table_is_current(self, table):
+        return (getattr(table, '_iosql_generation', None) == getattr(self, '_iosql_generation', None)
+                and getattr(table, '_iosql_namespace_revision', None)
+                == getattr(self, '_iosql_namespace_revision', None))
+
     def _reload_after_migration(self):
         """让外部持有的旧表对象在下一次使用时也能重新绑定。"""
         if self._uri_schema == 'postgresql':
@@ -219,9 +224,7 @@ class Database(object):
             self._tables = {name: table for name, table in self._tables.items()
                             if (root / name).is_dir()}
         for table in previous:
-            if (getattr(table, '_iosql_generation', None) == self._iosql_generation
-                    and getattr(table, '_iosql_namespace_revision', None)
-                    == self._iosql_namespace_revision):
+            if self._table_is_current(table):
                 continue
             table._iosql_invalidating = True
             try:
@@ -236,6 +239,19 @@ class Database(object):
         return value
 
     def __getitem__(self, table_name):
+        table = self._get_table(table_name)
+        # 发布后的缓存对象需先在表租约中重新绑定，旧声明无法判断新表是否缺少配置。
+        if self._uri_schema in ('sqlite', 'sqlite3') and (
+                table._page_size_pending or not self._table_is_current(table)):
+            table._try_backfill_page_size()
+        return table
+
+    @guarded
+    def _table_for_inspection(self, table_name):
+        """迁移预检和 Web 读取只加载已有表，缓存命中后仍允许普通打开执行升级。"""
+        return self._get_table(table_name)
+
+    def _get_table(self, table_name):
         with self._tables_lock:
             if self._uri_schema in ["sqlite", "sqlite3", "parquet"]:
                 table_name = self._table_cls._validate_table_name(table_name)
@@ -292,6 +308,9 @@ class Database(object):
                 })
                 if self._pragma_dict is not None:
                     table_options["pragma_dict"] = self._pragma_dict
+                if self._uri_schema in ("sqlite", "sqlite3"):
+                    # 包括代际切换时的重建，统一由普通打开入口决定是否补写。
+                    table_options["_defer_page_size"] = True
             table = self._table_cls(self._uri, **table_options)
             table._owner_db = weakref.ref(self)
             self._tables[table_name] = table

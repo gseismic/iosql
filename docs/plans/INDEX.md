@@ -83,3 +83,5 @@
 | 2027-01-01 09:29 | [三引擎宽表读写优化](PLAN-20270101-001-model-unknown-wide-engines.md) / [结果](PLAN-20270101-001-model-unknown-wide-engines-OUTCOME.md) | 已完成（WORKTREE） | SQLite、Parquet 和 PostgreSQL 读写优化，专项及集成 699 通过，11 跳过。 |
 | 2027-01-01 10:04 | [SQLite 按表选页](PLAN-20270101-002-model-unknown-sqlite-page-policy.md) | 进行中 | 自动选择、新文件继承和旧表打开时补写。 |
 | 2027-01-01 10:10 | [SQLite 按表选页](PLAN-20270101-002-model-unknown-sqlite-page-policy.md) / [结果](PLAN-20270101-002-model-unknown-sqlite-page-policy-OUTCOME.md) | 已完成（WORKTREE） | 旧表打开自动补写，复制后新文件继承。798 通过，11 跳过。 |
+| 2027-01-01 13:45 | [SQLite 页大小复审修复](PLAN-20270101-003-model-unknown-sqlite-page-review.md) | 进行中 | 隔离迁移和 Web 检查，修复只读、损坏分段和写入重试。 |
+| 2027-01-01 13:57 | [SQLite 页大小复审修复](PLAN-20270101-003-model-unknown-sqlite-page-review.md) / [结果](PLAN-20270101-003-model-unknown-sqlite-page-review-OUTCOME.md) | 已完成 | 五项复审问题均已修复，新增 19 项回归。1136 通过，12 跳过。 |

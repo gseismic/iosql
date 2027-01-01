@@ -46,6 +46,18 @@ _TABLE_NAME_PATTERN = re.compile(r'no such table: (\w+)')
 _TABLE_EXISTS_PATTERN = re.compile(r'table (.+) already exists')
 _DUPLICATE_COLUMN_PATTERN = re.compile(r'duplicate column name: (\w+)')
 
+
+def _validate_insert_options(batch_size, commit):
+    """目录表在创建文件前与单文件写入共用参数校验。"""
+    if commit is not True:
+        raise ValueError(
+            'insert_all(commit=...) 仅支持 True: '
+            '连接池模式下批量操作结束时会统一提交，无法支持延迟提交'
+        )
+    if isinstance(batch_size, bool) or not isinstance(batch_size, numbers.Integral) or batch_size <= 0:
+        raise BadArgument('batch_size must be a positive integer')
+
+
 """
 是否关闭cursor 几乎没有影响: 只是关闭后不能用于查询
 注意：
@@ -720,17 +732,7 @@ class Table:
                    ignore: bool = False, batch_size: int = 5000, commit: bool = True, 
                    ensure_table: bool = False, ensure_column: bool = False, **kwargs) -> None:
         """批量插入数据，使用单个连接进行整个批量操作以提高性能"""
-        if commit is not True:
-            raise ValueError(
-                'insert_all(commit=...) 仅支持 True: '
-                '连接池模式下批量操作结束时会统一提交，无法支持延迟提交'
-            )
-        if (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, numbers.Integral)
-            or batch_size <= 0
-        ):
-            raise BadArgument('batch_size must be a positive integer')
+        _validate_insert_options(batch_size, commit)
         batch_size = int(batch_size)
         if not list_kv:
             return

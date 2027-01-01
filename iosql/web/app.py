@@ -359,8 +359,8 @@ def _build_case_node(comp: dict[str, Any]) -> Any:
     return Case(comp["field"], comp["op"], value)
 
 
-def get_table(db: Any, name: str) -> Any:
-    """统一的表引用获取：先校验存在性，再裸 db.table(name)。
+def get_table(db: Any, name: str, *, for_write: bool = False) -> Any:
+    """先校验存在性。浏览、预览和迁移源检查都不升级表元数据。
 
     绝不传契约参数——避免对已有表重复声明契约触发 TableSpecConflict。
     探针确认：db.table(未知表名) 会返回 ghost 对象而不报错，所以
@@ -374,7 +374,7 @@ def get_table(db: Any, name: str) -> Any:
             hint=f"当前库中的表: {summary or '(空库)'}",
             status=404,
         )
-    return db.table(name)
+    return db.table(name) if for_write else db._table_for_inspection(name)
 
 
 def table_columns(table: Any, spec: Any) -> list[str]:
@@ -1713,7 +1713,7 @@ def _register_write_routes(app: FastAPI) -> None:
     @app.post("/api/table/{name}/write", dependencies=dependencies)
     def post_write(name: str, body: WriteBody, request: Request) -> dict:
         db = request.app.state.db
-        table = get_table(db, name)
+        table = get_table(db, name, for_write=True)
         if not isinstance(body.rows, list) or not body.rows:
             raise _bad_request(
                 "rows 必须是非空列表",
@@ -1736,7 +1736,7 @@ def _register_write_routes(app: FastAPI) -> None:
     @app.post("/api/table/{name}/delete", dependencies=dependencies)
     def post_delete(name: str, body: DeleteBody, request: Request) -> dict:
         db = request.app.state.db
-        table = get_table(db, name)
+        table = get_table(db, name, for_write=True)
         if not body.where:
             raise AppError(
                 detail="where 必填",
@@ -1751,7 +1751,7 @@ def _register_write_routes(app: FastAPI) -> None:
     @app.post("/api/table/{name}/truncate", dependencies=dependencies)
     def post_truncate(name: str, body: TruncateBody, request: Request) -> dict:
         db = request.app.state.db
-        table = get_table(db, name)
+        table = get_table(db, name, for_write=True)
         if body.confirm != name:
             raise _bad_request(
                 "确认文本不匹配",
@@ -1764,7 +1764,7 @@ def _register_write_routes(app: FastAPI) -> None:
     @app.post("/api/table/{name}/create_index", dependencies=dependencies)
     def post_create_index(name: str, body: CreateIndexBody,
                           request: Request) -> dict:
-        table = get_table(request.app.state.db, name)
+        table = get_table(request.app.state.db, name, for_write=True)
         if body.order not in ("asc", "desc"):
             raise _bad_request(
                 f"非法索引方向 `{body.order}`",
@@ -1776,14 +1776,14 @@ def _register_write_routes(app: FastAPI) -> None:
 
     @app.post("/api/table/{name}/compact", dependencies=dependencies)
     def post_compact(name: str, body: CompactBody, request: Request) -> dict:
-        table = get_table(request.app.state.db, name)
+        table = get_table(request.app.state.db, name, for_write=True)
         result = table.compact(partition=body.partition, target_rows=body.target_rows)
         return {"result": serialize_result(result)}
 
     @app.post("/api/table/{name}/cleanup_obsolete", dependencies=dependencies)
     def post_cleanup_obsolete(name: str, body: CleanupBody,
                               request: Request) -> dict:
-        table = get_table(request.app.state.db, name)
+        table = get_table(request.app.state.db, name, for_write=not body.dry_run)
         # 保留 iosql 自带语义：实删前默认 validate(deep=True)，失败抛 UnsafeOperation
         result = table.cleanup_obsolete(
             dry_run=body.dry_run, partition=body.partition

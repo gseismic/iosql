@@ -156,7 +156,7 @@ def _plan(owner, mapping, specs, target_uri, verify, dry_run, operation_id):
         raise BadArgument('specs 必须按本次已选源表名指定目标契约')
     plans = []
     for name, target_name in mapping.items():
-        table = owner[name] if isinstance(owner, Database) else owner
+        table = owner._table_for_inspection(name) if isinstance(owner, Database) else owner
         source_spec = table.spec()
         if source_spec is None:
             raise BadArgument(f'migrate_to requires a TableContract: {name}')
@@ -338,7 +338,7 @@ class LocalPublisher:
             self.old_names = sorted(names)
             for plan in plans:
                 if plan.target_name in names:
-                    table = db[plan.target_name]
+                    table = db._table_for_inspection(plan.target_name)
                     self.previous_parts[plan.name] = set(table.table_parts())
                     validate_contract(table.spec(), plan.target_spec)
                     if verify and table.count_rows() != 0:
