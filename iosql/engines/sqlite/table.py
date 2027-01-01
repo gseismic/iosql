@@ -141,6 +141,38 @@ _SQLITE_TYPE_ALIASES = {
 _IOSQL_METADATA_TABLE_NAME = "_iosql_metadata"
 _METADATA_UNSET = object()
 _ROWID_ALIASES = frozenset(('rowid', '_rowid_', 'oid'))
+_PAGE_SIZE_KEY = 'sqlite_page_size'
+_PAGE_SIZES = frozenset(1 << n for n in range(9, 17))
+
+
+def _estimate_page_size(column_count, rows=()):
+    """按首批最多八行估算，预留页头、记录头与行键空间，不扫描整批。"""
+    # 每列至少一个类型字节。仅有声明时按每列八字节载荷估算。
+    payload = 8 * column_count if not rows else 0
+    for row in rows[:8]:
+        size = 0
+        for value in row.values():
+            if type(value) is str:
+                size += len(value[:65536].encode('utf-8', errors='replace')) + 2
+            elif type(value) in (bytes, bytearray, memoryview):
+                size += memoryview(value).nbytes + 2
+            elif value is not None:
+                size += 8
+            if size >= 65536:
+                return 65536
+        payload = max(payload, size)
+    estimate = 64 + column_count + payload
+    return 1 << min(16, max(12, (estimate - 1).bit_length()))
+
+
+def _page_size_option(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip() in {str(n) for n in _PAGE_SIZES}:
+        return int(value)
+    if type(value) is int and value in _PAGE_SIZES:
+        return value
+    raise BadArgument('page_size 必须是 512 到 65536 之间的 2 的整数次幂')
 
 
 @dataclass(frozen=True)
@@ -426,7 +458,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
             max_ordered_read_connections,
         )
         self._pragma_dict = copy.deepcopy(_MYSQLITE_DEFAULT_PRAGMA)
-        self._pragma_dict.update(pragma_dict or {})
+        for key, value in (pragma_dict or {}).items():
+            self._set_pragma_option(key, value)
         self._meta_db = None
         self._table_meta_db = None
         self._db_parts = OrderedDict()
@@ -708,6 +741,67 @@ class Table(TimeseriesQueryMixin, BaseTable):
                         (new_name, old_name),
                     )
 
+    def _new_page_size(self, meta, column_count, rows=()):
+        explicit = self._pragma_dict.get('page_size')
+        if explicit is not None:
+            return explicit
+        if meta and _PAGE_SIZE_KEY in meta:
+            size = meta[_PAGE_SIZE_KEY]
+            if type(size) is not int or size not in _PAGE_SIZES:
+                raise UnsafeOperation('表元数据 sqlite_page_size 无效，请检查表元数据')
+            return size
+        return _estimate_page_size(column_count, rows)
+
+    def _legacy_page_size(self):
+        """从清单中取一个最近登记的可见文件，不加载全量分段统计或打开所有分区。"""
+        with self.table_meta_db.get_connection() as conn:
+            for table, key in ((_TABLE_SEGMENT_TABLE_NAME, 'part_key'), (_TABLE_PART_TABLE_NAME, 'part')):
+                columns = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
+                if key not in columns:
+                    continue
+                visible = " AND (state IS NULL OR lower(state) != 'obsolete')" if 'state' in columns else ''
+                ref = conn.execute(
+                    f'SELECT {key} FROM {table} WHERE table_name=?{visible} ORDER BY rowid DESC LIMIT 1',
+                    (self._table_name,),
+                ).fetchone()
+                if ref:
+                    break
+            else:
+                return 0
+        path = self._get_part_dbfile(ref[0])
+        if not os.path.isfile(path):
+            return 0
+        reservation = reserve_process_connections(1, self._max_process_connections)
+        try:
+            with closing(self._open_part_read_conn(path)) as conn:
+                return conn.execute('PRAGMA page_size').fetchone()[0]
+        finally:
+            release_process_connections(reservation)
+
+    def _backfill_page_size(self):
+        """只在旧表首次打开时补一个字段。读数据文件和写元数据不同时占用连接。"""
+        with self._mutation_lock():
+            meta = self.get_table_meta()
+            if not meta or _PAGE_SIZE_KEY in meta:
+                return meta
+            size = self._pragma_dict.get('page_size')
+            if size is None:
+                size = max(_estimate_page_size(len(meta['column_info'])), self._legacy_page_size())
+            # 原样保留旧版契约、扩展字段及列序，不走重新建表的元数据归一化。
+            with self.table_meta_db.transaction(immediate=True) as conn:
+                raw = conn.execute(
+                    f'SELECT meta FROM {_TABLE_META_TABLE_NAME} WHERE table_name=?',
+                    (self._table_name,),
+                ).fetchone()
+                stored = json.loads(raw[0])
+                stored[_PAGE_SIZE_KEY] = size
+                conn.execute(
+                    f'UPDATE {_TABLE_META_TABLE_NAME} SET meta=? WHERE table_name=?',
+                    (json.dumps(stored), self._table_name),
+                )
+            meta[_PAGE_SIZE_KEY] = size
+            return meta
+
     def _load_partition(self) -> Partition | None:
         """Load partition from table metadata.
 
@@ -715,6 +809,14 @@ class Table(TimeseriesQueryMixin, BaseTable):
             Partition object if partition info exists, None otherwise
         """
         meta = self.get_table_meta()
+        if self._storage_engine == 'sqlite' and meta and _PAGE_SIZE_KEY not in meta:
+            # 只读打开不因升级失败而丧失读取能力，下次可写打开时重试。
+            try:
+                meta = self._backfill_page_size()
+            except (PermissionError, sqlite3.OperationalError) as exc:
+                if not isinstance(exc, PermissionError) and 'readonly' not in str(exc).lower():
+                    raise
+                logger.warning(f'表 {self._table_name} 只读，未补写 SQLite 页大小: {exc}')
         if meta and "partition" in meta and meta["partition"]:
             partition_meta = meta["partition"]
             if isinstance(partition_meta, dict) and "type" in partition_meta:
@@ -5557,11 +5659,15 @@ class Table(TimeseriesQueryMixin, BaseTable):
 
         part_dbfile = self._get_part_dbfile(part)
 
-        if not os.path.isfile(part_dbfile) and self._registered_data_file(part, logical_part):
-            raise UnsafeOperation(f'已登记的分区数据文件缺失: {part_dbfile}')
+        page_size = None
+        if not os.path.isfile(part_dbfile):
+            if self._registered_data_file(part, logical_part):
+                raise UnsafeOperation(f'已登记的分区数据文件缺失: {part_dbfile}')
+            # 首次尝试 INSERT 就会建文件并启用 WAL，不能等到 CREATE TABLE。
+            page_size = self._new_page_size(current_meta, len(column_type or {}), part_data)
         try:
             part_table_name = _PART_DATA_TABLE_NAME
-            with self._part_db(part_dbfile, auto_commit=True) as part_db:
+            with self._part_db(part_dbfile, auto_commit=True, page_size=page_size) as part_db:
                 aliases = self._declared_aliases((current_meta or {}).get('column_info'))
                 if aliases:
                     self._check_physical_aliases(part_db[part_table_name].query, aliases)
@@ -5597,6 +5703,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     # 相对存量的新列补齐到旧分区，保证旧分区缺失列读为 NULL
                     #（否则 SQLite 双引号字面量会把缺失列静默变成字符串）
                     self._evolve_sqlite_columns(current_meta, createtable_meta)
+                if page_size is not None:
+                    createtable_meta[_PAGE_SIZE_KEY] = page_size
                 self._sync_contract_columns(createtable_meta)
 
                 # 确保表格建好后，才写meta，确保不删列(不支持)情况下，meta中有的信息, 表中都有
@@ -5909,6 +6017,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
             raise BadArgument(f'无法保存 SQLite 建表元数据: {exc}') from exc
 
     def _evolve_sqlite_columns(self, current_meta, candidate, *, manual=False, column_order=None):
+        if _PAGE_SIZE_KEY in current_meta:
+            candidate[_PAGE_SIZE_KEY] = current_meta[_PAGE_SIZE_KEY]
         existing = current_meta['column_info']
         requested = candidate['column_info']
         fresh = {name: item for name, item in requested.items()
@@ -5992,7 +6102,8 @@ class Table(TimeseriesQueryMixin, BaseTable):
             mysqlite_columns.append(dic)
 
         indexes = self._logical_indexes()
-        with self._part_db(part_dbfile, auto_commit=True) as db:
+        page_size = self._new_page_size(createtable_meta, len(mysqlite_columns))
+        with self._part_db(part_dbfile, auto_commit=True, page_size=page_size) as db:
             db[part_table_name].create_table(
                 mysqlite_columns,
                 pk=createtable_meta["pk"],
@@ -6040,8 +6151,11 @@ class Table(TimeseriesQueryMixin, BaseTable):
         return self._meta_db
 
     @contextmanager
-    def _part_db(self, part_dbfile, auto_commit=True):
-        db = self._acquire_part_db(part_dbfile, auto_commit)
+    def _part_db(self, part_dbfile, auto_commit=True, *, page_size=None):
+        if page_size is None:
+            db = self._acquire_part_db(part_dbfile, auto_commit)
+        else:
+            db = self._acquire_part_db(part_dbfile, auto_commit, page_size=page_size)
         thread_id = threading.get_ident()
         with self._db_parts_condition:
             self._db_parts_lease_threads[thread_id] = (
@@ -6063,7 +6177,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     self._db_parts_leases[part_dbfile] = leases - 1
                 self._db_parts_condition.notify_all()
 
-    def _acquire_part_db(self, part_dbfile, auto_commit):
+    def _acquire_part_db(self, part_dbfile, auto_commit, *, page_size=None):
         while True:
             db_to_close = None
             with self._db_parts_condition:
@@ -6085,9 +6199,12 @@ class Table(TimeseriesQueryMixin, BaseTable):
                     return db
 
                 if self._open_part_db_count_locked() < self._num_opened_max_allowed:
+                    pragmas = self._pragma_dict
+                    if page_size is not None:
+                        pragmas = {**pragmas, 'page_size': page_size}
                     db = MyDatabase(
                         part_dbfile,
-                        pragma_dict=self._pragma_dict,
+                        pragma_dict=pragmas,
                         auto_commit=auto_commit,
                         max_connections=self._max_connections_per_file,
                         max_process_connections=self._max_process_connections,
@@ -6127,8 +6244,13 @@ class Table(TimeseriesQueryMixin, BaseTable):
             if key not in exclude and db and not db.is_closed()
         )
 
-    def pragma(self, key, value=None):
+    def _set_pragma_option(self, key, value):
+        if str(key).lower() == 'page_size':
+            key, value = 'page_size', _page_size_option(value)
         self._pragma_dict[key] = value
+
+    def pragma(self, key, value=None):
+        self._set_pragma_option(key, value)
 
     def create_table(self, column_type, pk, partition=None, **kwargs):
         """手动建表并登记逻辑结构；分区/segment 文件在首次写入时创建。"""
@@ -6157,6 +6279,7 @@ class Table(TimeseriesQueryMixin, BaseTable):
             )
             if not meta:
                 self._validate_create_request(createtable_meta)
+                createtable_meta[_PAGE_SIZE_KEY] = self._new_page_size(None, len(columns))
                 if contract.partition:
                     createtable_meta[self._partition_routing_key] = self._routing_version(contract.to_partition())
             else:
