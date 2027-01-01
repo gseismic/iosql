@@ -73,6 +73,14 @@ def normalize_sqlite_parameters(params):
         return ()
     if not _has_np and type(params) in (list, tuple, dict):
         return params
+    if type(params) in (list, tuple):
+        # 逐项确认常见原生参数，遇到子类或 NumPy 标量仍走完整转换。
+        for value in params:
+            if (value is not None and type(value) is not float
+                    and type(value) is not int and type(value) is not str):
+                break
+        else:
+            return tuple(params)
     if isinstance(params, Mapping):
         return {key: normalize_sqlite_value(value) for key, value in params.items()}
     return tuple(normalize_sqlite_value(value) for value in params)
@@ -206,6 +214,10 @@ def group_rows_by_keys(data: List[Dict[str, Any]]) -> List[Tuple[List[str], List
     previous_key = None
     getter = None
     for item in data:
+        # 仅原生字典且列序一致时可直接取值。乱序行仍按组首行的字段顺序取值。
+        if groups and type(item) is dict and list(item) == groups[-1][0]:
+            groups[-1][1].append(list(item.values()))
+            continue
         key = frozenset(item.keys())
         if not groups or key != previous_key:
             groups.append((list(item.keys()), []))

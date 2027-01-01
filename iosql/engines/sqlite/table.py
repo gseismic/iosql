@@ -1249,9 +1249,16 @@ class Table(TimeseriesQueryMixin, BaseTable):
             'integer': {'integer', 'float'}, 'float': {'integer', 'float'},
             'text': {'text', 'integer', 'float'}, 'blob': {'blob'},
         }
+        # 仅对声明可接收数字的原名列跳过通用推断。子类、别名及其他值仍逐项核验。
+        numeric_columns = {
+            name for name, (_, canonical) in declared.items()
+            if 'integer' in acceptable[canonical] and 'float' in acceptable[canonical]
+        }
         for row in rows:
             for column, value in row.items():
                 if value is None:
+                    continue
+                if (type(value) is float or type(value) is int) and column in numeric_columns:
                     continue
                 expected = declared.get(column) or declared.get(sqlite_identifier_key(str(column)))
                 if expected is None:
@@ -3188,9 +3195,13 @@ class Table(TimeseriesQueryMixin, BaseTable):
                 if field and stats.get(field, {}).get('complete') is False:
                     reread.add(field)
             # 只对本批缺列或首次覆盖旧行的列核对 DEFAULT，常规等宽追加不扫描数据。
-            supplied = set(rows[0])
+            # 仅统计主键等少量字段时，用小集合探测本行，避免反复复制整行字段。
+            supplied = set(stats)
             for row in rows:
-                supplied.intersection_update(row)
+                if not supplied:
+                    break
+                if type(row) is not dict or not supplied <= row.keys():
+                    supplied.intersection_update(row)
             uncertain = stats.keys() - supplied
             if segment.row_count:
                 uncertain.update(column for column in stats if previous.get(column, {}).get('min') is None)

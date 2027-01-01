@@ -11,6 +11,7 @@ import sys
 import json
 from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
+from operator import itemgetter
 from types import MappingProxyType
 from typing import Any, Dict, List
 import arrow
@@ -836,7 +837,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                         if isinstance(row, dict) and name in row and row[name] is not None else row
                         for row in data]
 
-        self._union_columns(data)
+        columns = self._union_columns(data)
         for row in data:
             missing = [name for name in (pk or []) if name not in row or row[name] is None]
             if missing:
@@ -874,6 +875,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                 rows_written = self._insert_into_table(
                     data,
                     self._table_name,
+                    columns=columns,
                     pk=pk,
                     replace=replace,
                     ignore=ignore,
@@ -998,7 +1000,7 @@ class Table(PostgreSQLQueryMixin, BaseTable):
         return columns
 
     def _insert_into_table(self, data: List[Dict], table_name: str, pk=None,
-                           replace=False, ignore=False):
+                           replace=False, ignore=False, *, columns=None):
         """Insert data into a specific table (multi-row VALUES 分页批量)。"""
         if not data:
             return 0
@@ -1009,7 +1011,9 @@ class Table(PostgreSQLQueryMixin, BaseTable):
         conn = self.connect()
         cursor = conn.cursor()
 
-        columns = self._union_columns(data)
+        # 分区写入仍按各分区独立取并集，避免将其他分区的列补成 NULL。
+        if columns is None:
+            columns = self._union_columns(data)
         col_identifiers = ', '.join(_pg_identifier(col) for col in columns)
         casts = None
         ordinal = '__iosql_ordinal'
@@ -1026,22 +1030,15 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                 casts = [physical_types.get(col) for col in columns]
             while ordinal in columns:
                 ordinal += '_'
-        param_rows = [
-            [row.get(col) for col in columns]
-            for row in data
-        ]
-        page_size = max(1, _INSERT_MAX_PARAMS // max(1, len(columns)))
-        rows_written = 0
 
-        for start in range(0, len(param_rows), page_size):
-            page = param_rows[start:start + page_size]
+        def page_sql(row_count):
             insert_sql = f'INSERT INTO {_pg_identifier(table_name)} ({col_identifiers}) '
             if replace:
                 # SQL 类型归一后去重；同页按最后输入行覆盖，跨页按顺序覆盖。
                 # 不能仅比较 Python 主键，例如 1 与 '1' 在 BIGINT 列中属于同一行。
                 placeholders = ', '.join(
                     '%s::' + cast.replace('%', '%%') if cast else '%s' for cast in casts)
-                values_sql = ', '.join(f'({placeholders}, {index})' for index in range(len(page)))
+                values_sql = ', '.join(f'({placeholders}, {index})' for index in range(row_count))
                 conflict_cols = ', '.join(_pg_identifier(col) for col in pk)
                 insert_sql += (
                     f'SELECT DISTINCT ON ({conflict_cols}) {col_identifiers} '
@@ -1062,13 +1059,32 @@ class Table(PostgreSQLQueryMixin, BaseTable):
                 else:
                     insert_sql += f' ON CONFLICT ({conflict_cols}) DO NOTHING'
             else:
-                values_sql = ', '.join(
-                    '(' + ', '.join(['%s'] * len(columns)) + ')' for _ in page)
+                placeholder = '(' + ', '.join(['%s'] * len(columns)) + ')'
+                values_sql = ', '.join([placeholder] * row_count)
                 insert_sql += f'VALUES {values_sql}'
                 if ignore:
                     insert_sql += ' ON CONFLICT DO NOTHING'
 
-            flat_params = [value for row in page for value in row]
+            return insert_sql
+
+        width = len(columns)
+        page_size = max(1, _INSERT_MAX_PARAMS // width)
+        getter = itemgetter(*columns) if width > 1 else None
+        rows_written = 0
+        # 只保留当前页参数。完整页共用一条 SQL，最后不足一页时重新生成。
+        previous_size = 0
+        for start in range(0, len(data), page_size):
+            page = data[start:start + page_size]
+            if len(page) != previous_size:
+                previous_size = len(page)
+                insert_sql = page_sql(previous_size)
+            flat_params = []
+            for row in page:
+                # 普通 dict 的键必是列并集的子集，等宽即字段齐全，顺序仍按并集。
+                if getter is not None and type(row) is dict and len(row) == width:
+                    flat_params.extend(getter(row))
+                else:
+                    flat_params.extend([row.get(col) for col in columns])
             cursor.execute(insert_sql, flat_params)
             rows_written += cursor.rowcount
         return rows_written

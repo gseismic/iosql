@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""比较 iosql SQLite 与 Parquet 后端在 200 列宽表上的性能。"""
+"""比较 iosql SQLite 与 Parquet 后端在宽表上的性能。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import statistics
 import sys
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -28,8 +29,6 @@ from benchmarks.benchmark_write import filesystem_info  # noqa: E402
 TABLE_NAME = "wide"
 PRIMARY_KEY = "id"
 COLUMN_COUNT = 200
-DATA_COLUMN_COUNT = COLUMN_COUNT - 1
-PROJECTION_COLUMNS = [PRIMARY_KEY, "value_001", "value_100", "value_199"]
 
 
 def _positive_int_list(text: str, label: str) -> list[int]:
@@ -52,6 +51,9 @@ def parse_args():
         default=[1_000, 10_000, 50_000, 100_000],
         help="每个后端测试的行数，逗号分隔",
     )
+    parser.add_argument("--columns", type=int, default=COLUMN_COUNT, help="总列数，含整数主键")
+    parser.add_argument("--sqlite-page-size", type=int, choices=[1 << n for n in range(9, 17)],
+                        help="新 SQLite 文件页大小（字节），默认沿用本机 SQLite 配置")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=5_000)
     parser.add_argument(
@@ -83,6 +85,8 @@ def parse_args():
 
 
 def _validate_args(args):
+    if args.columns < 4:
+        raise ValueError("columns 至少为 4，供四列投影使用")
     if args.repeats <= 0:
         raise ValueError("repeats 必须为正数")
     if args.batch_size <= 0 or args.read_batch_size <= 0:
@@ -95,13 +99,13 @@ def _validate_args(args):
         raise ValueError("segment-rows 必须为正数")
 
 
-def _column_types() -> dict[str, str]:
+def _column_types(column_count=COLUMN_COUNT) -> dict[str, str]:
     columns = {PRIMARY_KEY: "integer"}
     columns.update(
-        {f"value_{index:03d}": "float" for index in range(1, DATA_COLUMN_COUNT + 1)}
+        {f"value_{index:03d}": "float" for index in range(1, column_count)}
     )
-    if len(columns) != COLUMN_COUNT:
-        raise AssertionError(f"schema 应为 {COLUMN_COUNT} 列，实际 {len(columns)} 列")
+    if len(columns) != column_count:
+        raise AssertionError(f"schema 应为 {column_count} 列，实际 {len(columns)} 列")
     return columns
 
 
@@ -110,10 +114,10 @@ def _value(row_id: int, column_index: int) -> float:
     return float(((row_id * (column_index * 2 + 1) + column_index * 97) & 0xFFFF) / 100)
 
 
-def _rows(start: int, stop: int):
+def _rows(start: int, stop: int, column_count=COLUMN_COUNT):
     for row_id in range(start, stop):
         row = {PRIMARY_KEY: row_id}
-        for column_index in range(1, DATA_COLUMN_COUNT + 1):
+        for column_index in range(1, column_count):
             row[f"value_{column_index:03d}"] = _value(row_id, column_index)
         yield row
 
@@ -137,17 +141,17 @@ def _scan(table, fields, batch_size, where=None) -> tuple[float, int, float]:
     return time.perf_counter() - started, row_count, checksum
 
 
-def _check_samples(table, total_rows: int):
+def _check_samples(table, total_rows: int, projection):
     for row_id in sorted({0, total_rows - 1}):
         rows = table.select(
-            fields=PROJECTION_COLUMNS,
+            fields=projection,
             where=f"id == {row_id}",
             limit=1,
         )
         if len(rows) != 1 or rows[0]["id"] != row_id:
             raise AssertionError(f"抽样主键校验失败: id={row_id}")
-        for column_index in (1, 100, 199):
-            field = f"value_{column_index:03d}"
+        for field in projection[1:]:
+            column_index = int(field.split("_")[1])
             if rows[0][field] != _value(row_id, column_index):
                 raise AssertionError(f"抽样值校验失败: id={row_id}, column={field}")
 
@@ -163,7 +167,12 @@ def run_case(
     read_batch_size: int,
     selective_rows: int,
     keep_data: bool,
+    column_count: int = COLUMN_COUNT,
+    sqlite_page_size: int | None = None,
 ) -> dict:
+    projection = [PRIMARY_KEY] + [
+        f"value_{i:03d}" for i in (1, column_count // 2, column_count - 1)
+    ]
     root.mkdir(parents=True, exist_ok=True)
     case_dir = Path(
         tempfile.mkdtemp(
@@ -178,7 +187,7 @@ def run_case(
         "backend": backend,
         "rows": total_rows,
         "repeat": repeat,
-        "column_count": COLUMN_COUNT,
+        "column_count": column_count,
         "batch_size": batch_size,
         "segment_rows": segment_rows,
         "read_batch_size": read_batch_size,
@@ -190,11 +199,14 @@ def run_case(
 
     try:
         started = time.perf_counter()
-        database = Database(f"{backend}://{database_path}")
+        pragmas = None
+        if backend == "sqlite" and sqlite_page_size is not None:
+            pragmas = {"page_size": sqlite_page_size}
+        database = Database(f"{backend}://{database_path}", pragma_dict=pragmas)
         table = database.table(
             TABLE_NAME,
             pk=[PRIMARY_KEY],
-            columns=_column_types(),
+            columns=_column_types(column_count),
             segment=Segment.rows(
                 max_rows=segment_rows,
                 stats_columns=[PRIMARY_KEY],
@@ -208,7 +220,7 @@ def run_case(
         write_calls = 0
         for batch_start in range(0, total_rows, batch_size):
             batch_stop = min(batch_start + batch_size, total_rows)
-            batch = list(_rows(batch_start, batch_stop))
+            batch = list(_rows(batch_start, batch_stop, column_count))
             write_started = time.perf_counter()
             write_result = table.write(batch)
             write_call_seconds += time.perf_counter() - write_started
@@ -237,7 +249,7 @@ def run_case(
 
         projection_seconds, projection_rows, projection_checksum = _scan(
             table,
-            PROJECTION_COLUMNS,
+            projection,
             read_batch_size,
         )
         if projection_rows != total_rows:
@@ -250,7 +262,7 @@ def run_case(
         where = f"id >= {filter_start_id}"
         selective_seconds, selective_result_rows, selective_checksum = _scan(
             table,
-            PROJECTION_COLUMNS,
+            projection,
             read_batch_size,
             where=where,
         )
@@ -259,9 +271,9 @@ def run_case(
                 "条件扫描行数错误: "
                 f"{selective_result_rows}, expected={filter_row_count}"
             )
-        plan = table.explain_select(fields=PROJECTION_COLUMNS, where=where)
+        plan = table.explain_select(fields=projection, where=where)
         segment_count = len(table.segments())
-        _check_samples(table, total_rows)
+        _check_samples(table, total_rows, projection)
 
         segment_paths = [
             Path(segment["path"])
@@ -269,6 +281,12 @@ def run_case(
             if segment.get("path")
         ]
         data_paths = segment_paths
+        if backend == "sqlite":
+            with closing(sqlite3.connect(segment_paths[0].as_uri() + "?mode=ro", uri=True)) as conn:
+                actual = conn.execute("PRAGMA page_size").fetchone()[0]
+            result["sqlite_page_size"] = actual
+            if sqlite_page_size is not None and actual != sqlite_page_size:
+                raise AssertionError(f"SQLite 页大小应为 {sqlite_page_size}，实际 {actual}")
         result.update(
             {
                 "rows_seen": rows_seen,
@@ -341,11 +359,13 @@ def _ratio(numerator, denominator):
 
 
 def markdown_report(summary: dict) -> str:
+    width = summary["column_count"]
     lines = [
-        "# SQLite 与 Parquet：200 列宽表基准",
+        f"# SQLite 与 Parquet：{width} 列宽表基准",
         "",
         f"- 日期：`{summary['generated_at']}`",
-        f"- 表结构：`{summary['column_count']}` 列（1 个整数主键、199 个浮点列）",
+        f"- 表结构：`{summary['column_count']}` 列（1 个整数主键、{width - 1} 个浮点列）",
+        f"- SQLite 数据文件页大小（字节）：{summary.get('sqlite_page_size', '未记录')}",
         f"- 行数：`{', '.join(f'{rows:,}' for rows in summary['row_sizes'])}`",
         f"- 重复次数：`{summary['repeats']}`；展示值为重复运行的中位数",
         f"- 写入批次 / segment 上限：`{summary['batch_size']:,}` / `{summary['segment_rows']:,}` 行",
@@ -353,9 +373,9 @@ def markdown_report(summary: dict) -> str:
         "",
         "## 查询耗时中位数",
         "",
-        "查询耗时包含流式读取并构造返回行的时间。过滤查询读取 `id` 命中的最多 1,000 行或该规模的 10%，并记录 segment 裁剪。",
+        "查询耗时包含流式读取并构造返回行的时间。过滤查询按上述行数上限读取 `id` 命中的行，并记录 segment 裁剪。",
         "",
-        "| 行数 | 后端 | 全部 200 列（秒） | 4 列投影（秒） | 条件读取（秒） | count_rows（秒） | segment 裁剪（扫描/候选） |",
+        f"| 行数 | 后端 | 全部 {width} 列（秒） | 4 列投影（秒） | 条件读取（秒） | count_rows（秒） | segment 裁剪（扫描/候选） |",
         "|---:|---|---:|---:|---:|---:|---:|",
     ]
 
@@ -389,7 +409,7 @@ def markdown_report(summary: dict) -> str:
             "",
             "## 查询与写入吞吐中位数",
             "",
-            "写入吞吐按 `write()` 调用耗时计算；端到端吞吐包含 200 列数据生成。",
+            "写入吞吐按 `write()` 调用耗时计算；端到端吞吐包含数据生成。",
             "",
             "| 行数 | 后端 | 全列读取行/秒 | 4 列投影行/秒 | 条件读取行/秒 | 写入行/秒 | 端到端写入行/秒 | 数据文件 MB | 数据库 MB | segment |",
             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -540,6 +560,8 @@ def run_benchmark(args) -> dict:
                     read_batch_size=args.read_batch_size,
                     selective_rows=args.selective_rows,
                     keep_data=args.keep_data,
+                    column_count=args.columns,
+                    sqlite_page_size=args.sqlite_page_size,
                 )
                 runs.append(report)
                 print(
@@ -551,7 +573,8 @@ def run_benchmark(args) -> dict:
 
     summary = {
         "generated_at": generated_at,
-        "column_count": COLUMN_COUNT,
+        "column_count": args.columns,
+        "sqlite_page_size": next(r["sqlite_page_size"] for r in runs if r["backend"] == "sqlite"),
         "row_sizes": args.rows,
         "repeats": args.repeats,
         "batch_size": args.batch_size,

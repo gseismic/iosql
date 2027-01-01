@@ -488,6 +488,15 @@ db = Database(
 )
 ```
 
+宽表经常整行读取时，可以在新库试用 `Database("sqlite://wide.iosql", pragma_dict={"page_size": 8192})`。
+页大小以字节为单位，在新文件开启 WAL 前设置。默认沿用 SQLite 配置。重开旧库不会重写已有文件，之后新建的分区或分段可以使用不同页大小。
+大页有机会减少宽行溢出，也可能增加文件体积和单次写入量。按实际列宽比较全列扫描、少量列查询和文件大小，再决定是否启用。
+例如分别用 4096 和 8192 运行以下基准，报告包含 SQLite 首个数据文件的实测页大小。
+
+```bash
+python benchmarks/benchmark_wide_backends.py --columns 500 --rows 2000 --batch-size 2000 --sqlite-page-size 8192 --repeats 3
+```
+
 `max_open_partitions` 是每张逻辑表允许缓存的分区数据库数量，
 `max_connections_per_file` 是每个 SQLite 文件的连接池上限，
 `max_process_connections` 是所有 mysqlite 连接池与有序 raw 读连接共享的进程级真实连接预算，

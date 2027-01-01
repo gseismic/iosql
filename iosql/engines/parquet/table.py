@@ -420,9 +420,10 @@ class Table(DirectoryTable):
             with self._connection() as conn:
                 conn.execute('BEGIN TRANSACTION')
                 self._mutable_table(conn, path if replace else None, column_types, pk)
-                if (replace or ignore or not _try_bulk_insert(
+                if (replace or not _try_bulk_insert(
                         conn, part_data, list(column_types),
-                        [_sql_type(type_) for type_ in column_types.values()], fields)):
+                        [_sql_type(type_) for type_ in column_types.values()], fields,
+                        pk if ignore else ())):
                     conn.executemany(
                         f'INSERT{action} INTO data ({fields}) VALUES ({placeholders})',
                         [[row.get(column) for column in column_types] for row in part_data],

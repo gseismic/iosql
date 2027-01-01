@@ -369,7 +369,10 @@ class DatabaseConnectionPool:
             with self._lock:
                 pragma_dict = dict(self._pragma_dict)
             applied = {}
-            for key, value in pragma_dict.items():
+            # 新文件进入 WAL 后无法再改页大小，其他配置保持原有相对顺序。
+            for key, value in sorted(
+                pragma_dict.items(), key=lambda item: str(item[0]).lower() != 'page_size',
+            ):
                 value = self._format_pragma_value(value)
                 if value is None:
                     continue

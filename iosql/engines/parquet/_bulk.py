@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 
@@ -45,7 +46,7 @@ def _compatible(values, sql_type):
     return True
 
 
-def try_insert(conn, rows, columns, sql_types, fields):
+def try_insert(conn, rows, columns, sql_types, fields, ignore_keys=()):
     """尝试无冲突覆盖的列式 INSERT；无法证明等价时返回 False。
 
     调用方持有事务和连接。此方法只在开始 INSERT 前回退；SQL 的约束错误
@@ -57,6 +58,12 @@ def try_insert(conn, rows, columns, sql_types, fields):
     if any(not _compatible(values, sql_type)
            for values, sql_type in zip(vectors, sql_types)):
         return False
+    if ignore_keys:
+        # 规范类型已保证同列 Python 键与 DuckDB 的相等语义一致。批内重复仍交给
+        # 逐行 OR IGNORE 保留首行；与已有文件的冲突继续由调用方统一过滤。
+        keys = [vectors[columns.index(key)] for key in ignore_keys]
+        if len(set(zip(*keys))) != len(rows):
+            return False
 
     pa = _optional_arrow()
     if pa is not None:
@@ -73,6 +80,11 @@ def try_insert(conn, rows, columns, sql_types, fields):
         conn.register('__iosql_bulk_input', batch)
         conn.execute(f'INSERT INTO data ({fields}) SELECT * FROM __iosql_bulk_input')
     else:
+        # 缺少 pandas 时 DuckDB 可能为列表的每个元素重复探测可选依赖。
+        # 仅将已验证的数值列编码为单个列表文本参数，由显式类型转换还原。
+        for index, sql_type in enumerate(sql_types):
+            if sql_type in ('BIGINT', 'DOUBLE'):
+                vectors[index] = json.dumps(vectors[index], separators=(',', ':'), allow_nan=False)
         expressions = ', '.join(f'UNNEST(?::{sql_type}[])' for sql_type in sql_types)
         conn.execute(f'INSERT INTO data ({fields}) SELECT {expressions}', vectors)
     return True
